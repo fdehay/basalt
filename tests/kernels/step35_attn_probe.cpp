@@ -5,14 +5,12 @@
 // rather than assumes:
 //   1. head width 128 at ratio 3 and 8 (the window kernel's 128 path): result against a double-precision reference;
 //   2. ratio 12 (96 / 8) at head width 128: whether the kernel accepts it at all (GMAX = 8 says no);
-//   3. the same call in a child process, because the kernel exits the process on invalid arguments.
+//   3. the same call's prompt path at head width 128 and a non-zero first position.
 // Exit 77 without a GPU.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 
 #include <cuda_runtime.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include <cmath>
 #include <cstdio>
@@ -207,88 +205,30 @@ double bench_prompt_us(int nh, int hd) {
     return us;
 }
 
-bool accepted_in_child(int nh, double& err) {
-    std::fflush(stdout);   // the child inherits the parent's unflushed buffer: flush before forking or lines repeat
-    int fds[2];
-    if (pipe(fds) != 0) return false;
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(fds[0]);
-        const double e = nh < 0 ? run_prompt(-nh, HD, 6, 0) : run_case(nh);
-        if (write(fds[1], &e, sizeof e) != (ssize_t) sizeof e) _exit(3);
-        close(fds[1]);
-        _exit(0);
-    }
-    close(fds[1]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    if (ok) ok = read(fds[0], &err, sizeof err) == (ssize_t) sizeof err;
-    close(fds[0]);
-    return ok;
-}
-
-// The same prompt check at a chosen geometry: PT rows from position P0 (several tiles, and a non-zero first position).
-bool prompt_in_child(int nh, int PT, int P0, double& err) {
-    std::fflush(stdout);
-    int fds[2];
-    if (pipe(fds) != 0) return false;
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(fds[0]);
-        const double e = run_prompt(nh, HD, PT, P0);
-        if (write(fds[1], &e, sizeof e) != (ssize_t) sizeof e) _exit(3);
-        close(fds[1]);
-        _exit(0);
-    }
-    close(fds[1]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    if (ok) ok = read(fds[0], &err, sizeof err) == (ssize_t) sizeof err;
-    close(fds[0]);
-    return ok;
-}
-
 }  // namespace
 
 int main() {
-    // The checks run in children: a child forked after CUDA is initialised inherits a broken context. The GPU check
-    // runs in a child too; the parent touches CUDA only for the benchmark after every fork is done.
-    {
-        std::fflush(stdout);
-        pid_t pid = fork();
-        if (pid == 0) {
-            int n = 0;
-            const bool any = cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
-            _exit(any ? 0 : 77);
-        }
-        int status = 0;
-        waitpid(pid, &status, 0);
-        if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
-            std::printf("SKIP: no GPU\n");
-            return 77;
-        }
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) {
+        std::printf("SKIP: no GPU\n");
+        return 77;
     }
 
     // 1. head width 128 at ratio 3 (24/8), 8 (64/8, full layers) and 12 (96/8, sliding layers): accepted and correct
     for (int nh : {24, 64, 96}) {
-        double err = -1;
-        const bool ok = accepted_in_child(nh, err);
-        const bool good = ok && err < 1e-2;
+        const double err = run_case(nh);
+        const bool good = err < 1e-2;
         std::printf("hd128 ratio %2d/8 (%2d query heads): %s, max abs error %.3e\n", nh, nh, good ? "accepted" : "NOT accepted or wrong", err);
         if (!good) ++g_fail;
     }
-
 
     // 3. the prompt chunk (fp16 cache) at head width 128: the model's three group ratios, several tiles, and rows
     // starting at a non-zero position
     struct PromptCase { int nh, PT, P0; };
     const PromptCase prompt_cases[] = {{24, 6, 0}, {64, 6, 0}, {96, 6, 0}, {96, 70, 0}, {96, 5, 130}};
     for (const PromptCase& c : prompt_cases) {
-        double err = -1;
-        const bool ok = prompt_in_child(c.nh, c.PT, c.P0, err);
-        const bool good = ok && err < 1e-2;
+        const double err = run_prompt(c.nh, HD, c.PT, c.P0);
+        const bool good = err < 1e-2;
         std::printf("prompt chunk (fp16), hd128 ratio %2d/8, %3d rows at %3d: %s, max abs error %.3e\n", c.nh, c.PT,
                     c.P0, good ? "accepted" : "NOT accepted or wrong", err);
         if (!good) ++g_fail;

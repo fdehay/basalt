@@ -19,8 +19,6 @@ class Adapter final : public model::ModelAdapter {
 public:
     const char* arch() const override { return kArch; }
 
-    const char* model_name(const core::Json&) const override { return "Step-3.7-Flash"; }
-
     int planned_spec(const program::CommonOptions&) const override { return 0; }   // no drafter
 
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
@@ -84,7 +82,7 @@ public:
     // ChatML: <|im_end|> ends the turn, <|im_start|> opens one, and the reply is the assistant's. <im_patch> is the
     // image placeholder of the template (vision is a later milestone).
     model::TokenNames token_names() const override {
-        return {{"<|im_end|>"}, "<|im_start|>", "<im_patch>", "", "assistant"};
+        return {{"<|im_end|>"}, "<|im_start|>", "<im_patch>", "", "assistant", "system"};
     }
 
     // The GGUF's pre-tokenizer is `deepseek-v3`; its pattern is the qwen35 one (the pack ships the same regex).

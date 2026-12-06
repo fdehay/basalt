@@ -8,8 +8,6 @@
 #include "basalt/kernels/dense_ops.hpp"
 
 #include <cuda_runtime.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include <cmath>
 #include <cstdio>
@@ -107,15 +105,8 @@ void check(const char* name, int rot, float theta, const char* ref_path) {
 }  // namespace
 
 int main() {
-    std::fflush(stdout);
-    pid_t gp = fork();
-    if (gp == 0) {
-        int n = 0;
-        _exit(cudaGetDeviceCount(&n) == cudaSuccess && n > 0 ? 0 : 77);
-    }
-    int gs = 0;
-    waitpid(gp, &gs, 0);
-    if (!(WIFEXITED(gs) && WEXITSTATUS(gs) == 0)) {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) {
         std::printf("SKIP: no GPU\n");
         return 77;
     }

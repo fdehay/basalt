@@ -10,8 +10,6 @@
 #include "basalt/kernels/gqa_attn.hpp"
 
 #include <cuda_runtime.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -313,39 +311,11 @@ double window_chunk_invariance(int nh) {
     return worst;
 }
 
-// Runs one case in a child process: the kernel exits the process on invalid arguments.
-bool in_child(int nh, int cells, int T, int window, int pos0, int cap, double& err) {
-    std::fflush(stdout);
-    int fds[2];
-    if (pipe(fds) != 0) return false;
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(fds[0]);
-        const double e = run(nh, cells, T, window, pos0, cap);
-        if (write(fds[1], &e, sizeof e) != (ssize_t) sizeof e) _exit(3);
-        _exit(0);
-    }
-    close(fds[1]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    if (ok) ok = read(fds[0], &err, sizeof err) == (ssize_t) sizeof err;
-    close(fds[0]);
-    return ok;
-}
-
 }  // namespace
 
 int main() {
-    std::fflush(stdout);
-    pid_t gp = fork();
-    if (gp == 0) {
-        int n = 0;
-        _exit(cudaGetDeviceCount(&n) == cudaSuccess && n > 0 ? 0 : 77);
-    }
-    int gs = 0;
-    waitpid(gp, &gs, 0);
-    if (!(WIFEXITED(gs) && WEXITSTATUS(gs) == 0)) {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) {
         std::printf("SKIP: no GPU\n");
         return 77;
     }
@@ -358,9 +328,8 @@ int main() {
         {"SWA ring, ratio 12 (96/8), 4 rows at position 600, 512-cell ring", 96, 512, 4, 512, 600, 512},
     };
     for (const Case& c : cases) {
-        double err = -1;
-        const bool ok = in_child(c.nh, c.cells, c.T, c.window, c.pos0, c.cap, err);
-        const bool good = ok && err < 1e-2;
+        const double err = run(c.nh, c.cells, c.T, c.window, c.pos0, c.cap);
+        const bool good = err < 1e-2;
         std::printf("%-62s %s, max abs error %.3e\n", c.name, good ? "accepted" : "NOT accepted or wrong", err);
         if (!good) ++g_fail;
     }
