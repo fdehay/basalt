@@ -1,8 +1,10 @@
-// include/basalt/kernels/gqa_attn.hpp - causal grouped-query attention over an fp16 KV cache, head width 256.
+// include/basalt/kernels/gqa_attn.hpp - causal grouped-query attention over an fp16 KV cache, head width 256;
+// the window kernels and the fp16 prompt path also take 128.
 //
-// The cache holds one layer's cells as [cell][n_kv][256] fp16, K and V apart; query heads h and h + 1 ... share KV
-// head h / (n_head / n_kv), up to kGqaMaxGroup of them. Row t of a window or chunk sits at cell pos0 + t and sees cells
-// 0 .. pos0 + t.  q is fp32 [T][n_head][256], already normed and rotated; out fp32 [T][n_head][256]; scale 1/16.
+// The cache holds one layer's cells as [cell][n_kv][head_dim] fp16, K and V apart; query heads h and h + 1 ... share
+// KV head h / (n_head / n_kv), up to kGqaMaxGroup of them. Row t of a window or chunk sits at cell pos0 + t and sees
+// cells 0 .. pos0 + t. q is fp32 [T][n_head][head_dim], already normed and rotated; out fp32
+// [T][n_head][head_dim]; scale 1/sqrt(head_dim).
 //
 //   gqa_decode_attn   a decode window (T <= 8): cells split in chunks over the grid, fp32 dot products, the chunks'
 //                     partial softmax sums merged by a second kernel.  A row's output does not depend on T.
@@ -109,10 +111,12 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
 /// gqa_decode_attn for a block drafter's rows: head width 128 or 256, row t at position pos0 + t sees positions
 /// [max(min_pos, pos0 + t - window + 1), hi) (not causal), position p in cache cell p % cap. `block`: every row sees the
 /// first row's window, [max(min_pos, pos0 - window + 1), hi) (a drafter whose block shares its anchor's window). `q8`: the
-/// int8 cache instead (its codes decoded to the fp16 the fp16 path reads; not NVFP4).
+/// int8 cache instead (its codes decoded to the fp16 the fp16 path reads; not NVFP4). `causal`: row t stops at its own
+/// position, hi = pos0 + t + 1, instead of the shared `hi` (a prompt chunk's rows).
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block = false, KvInt8 q8 = {}, int64_t min_pos = 0);
+                     float* out, void* stream, bool block = false, KvInt8 q8 = {}, int64_t min_pos = 0,
+                     bool causal = false);
 struct GqaWindowSeg {
     const uint16_t* k_cache = nullptr;
     const uint16_t* v_cache = nullptr;
@@ -143,9 +147,10 @@ void kv4_to_int8(const KvInt8& f4, const KvInt8& out, int64_t cells, int n_kv, v
 /// Scratch floats gqa_prompt_attn needs to split a T-row chunk's cells `splits` ways (an int8 cache).
 size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits);
 /// `split_scratch` (optional, `split_floats` floats): lets an int8-cache launch split its cells over more blocks.
+/// `head_dim` (last, default 256): the fp16 cache path takes 128 or 256; the int8 and k8v5 paths take 256 only.
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8 = {}, float* split_scratch = nullptr,
-                     size_t split_floats = 0, KvFar far_kv = {});
+                     size_t split_floats = 0, KvFar far_kv = {}, int head_dim = 256);
 /// The prompt chunk's form on an int8 cache: BF16 queries and BF16 output rows (the same arithmetic; the output rounded once).
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
                           KvInt8 q8, float* split_scratch = nullptr, size_t split_floats = 0, KvFar far_kv = {});

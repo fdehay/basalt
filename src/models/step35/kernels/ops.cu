@@ -1,0 +1,42 @@
+// src/models/step35/kernels/ops.cu - the small glue kernels of the Step-3.7-Flash forward.
+#include "models/step35/kernels/ops.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cmath>
+
+namespace basalt::models::step35::kernels {
+namespace {
+
+__global__ void head_gate_scale_kernel(float* out, const float* gate, int tokens, int n_head, int head_dim) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t) tokens * n_head * head_dim;
+    if (i >= total) return;
+    const int h = (int) ((i / head_dim) % n_head);
+    const int t = (int) (i / ((int64_t) n_head * head_dim));
+    const float g = gate[(size_t) t * n_head + h];
+    out[i] *= 1.0f / (1.0f + expf(-g));
+}
+
+__global__ void swiglu_postclamp_kernel(const float* g, const float* u, float limit, float* h, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float gv = g[i];
+    const float act = fminf(gv / (1.0f + expf(-gv)), limit);
+    h[i] = act * fminf(fmaxf(u[i], -limit), limit);
+}
+
+}  // namespace
+
+void head_gate_scale(float* out, const float* gate, int tokens, int n_head, int head_dim, void* stream) {
+    const int64_t total = (int64_t) tokens * n_head * head_dim;
+    const int blocks = (int) ((total + 255) / 256);
+    head_gate_scale_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(out, gate, tokens, n_head, head_dim);
+}
+
+void swiglu_postclamp(const float* g, const float* u, float limit, float* h, int64_t n, void* stream) {
+    const int blocks = (int) ((n + 255) / 256);
+    swiglu_postclamp_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(g, u, limit, h, n);
+}
+
+}  // namespace basalt::models::step35::kernels

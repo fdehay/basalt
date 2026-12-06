@@ -47,6 +47,7 @@ the shares, and checks the model's modes without loading it.
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
 | [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards | refused |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
+| [Step-3.7-Flash](../models/step35.md#two-cards) | refused | 2 cards: layers up to a cut, the rest with the head | refused |
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.

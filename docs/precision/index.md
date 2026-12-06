@@ -24,6 +24,8 @@ Each model has one page for what it computes in and what each rounding costs. Th
   its own - quality against the BF16 base, the engine measured against llama.cpp reading the same IQ1_S bytes, and the tensor audit of
   the pack beside both ([parity](../models/glm-5-3-flash.md#parity), [against the BF16
   reference](../models/glm-5-3-flash.md#against-the-bf16-reference)).
+- [Step-3.7-Flash](step35.md): the native K-quant pack, the Q8_1 activation path and the 100-chunk BF16 quality gate;
+  the layer parity results are in the [model guide](../models/step35.md#parity).
 - [How quality is measured](quality.md): the suite in brief, the lossy routing flags, greedy identity and wikitext KLD
   (its BF16 bases and reproduction commands).
 - [Quality suite](quality-suite.md): the quality measure. A stored BF16 reference on chat conversations, scored by KLD, top-1

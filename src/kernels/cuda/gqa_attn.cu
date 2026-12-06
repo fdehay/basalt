@@ -22,7 +22,7 @@ constexpr int GMAX = kGqaMaxGroup;    // query heads per KV head
 constexpr int CHUNK = 32;             // cells per decode chunk
 constexpr int kDecSplits = 64;        // a decode row's blocks per KV head (its chunks dealt round robin)
 constexpr int HD = 256;              // the prompt kernel's head width
-constexpr float kScaleLog2 = 0.0625f * 1.4426950408889634f;   // 1/sqrt(256) * log2(e)
+constexpr float kScaleLog2 = 0.0625f * 1.4426950408889634f;   // 1/sqrt(256) * log2(e), the width-256 paths
 constexpr float kNeg = -1e30f;
 
 void check(const char* what) {
@@ -723,20 +723,24 @@ __device__ __forceinline__ float quad_sum(float v) {
 // 32.  QK^T on fp16 tensor cores with fp32 accumulation; P V on fp16 tensor cores accumulating each 32-cell tile in
 // fp16, added to the fp32 output.  Online softmax in fp32.
 constexpr int PNW = 6, PROWS = 16 * PNW, PBN = 32;
-constexpr int LDH = HD + 8;    // padded fp16 row (halves)
+// The fp16 prompt kernel takes its head width as a template parameter (128 or 256): the sizes below are the width's.
+template <int HD> constexpr int LDH_ = HD + 8;    // padded fp16 row (halves)
 
-struct PromptSmem16 {
-    __half q[PROWS][LDH];
-    __half k[PBN][LDH];
-    __half v[PBN][LDH];
+template <int HD> struct PromptSmem16Hd {
+    __half q[PROWS][LDH_<HD>];
+    __half k[PBN][LDH_<HD>];
+    __half v[PBN][LDH_<HD>];
 };
+// the width-256 struct the int8 and k8v5 prompt kernels share (their layouts are unchanged)
+using PromptSmem16 = PromptSmem16Hd<256>;
 
+template <int HD>
 __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                               const __half* __restrict__ vc, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
                                                               int64_t cs) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    PromptSmem16& sm = *reinterpret_cast<PromptSmem16*>(smem_raw);
+    PromptSmem16Hd<HD>& sm = *reinterpret_cast<PromptSmem16Hd<HD>*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int G = n_head / n_kv, PB = PROWS / G;   // query heads per KV head, positions per tile
     const int kvh = blockIdx.y;
@@ -747,6 +751,8 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
     const int ra = warp * 16 + g, rb = ra + 8;                         // this thread's two rows
     const int64_t pos_a = q0 + ra / G, pos_b = q0 + rb / G;
     const int head_a = kvh * G + ra % G, head_b = kvh * G + rb % G;
+    // the score's scale is the head width's: 1/sqrt(HD), in log2 units for the online softmax
+    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
 
     for (int i = tid; i < PROWS * HD / 4; i += PNW * 32) {
         const int r = i / (HD / 4), c = (i % (HD / 4)) * 4;
@@ -803,7 +809,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
                 const int64_t cell = c0 + n * 8 + tq * 2 + (i & 1);
                 const int64_t pos = i < 2 ? pos_a : pos_b;
                 const bool vis = cell <= pos0 + pos && cell < cells;
-                s[n][i] = vis ? s[n][i] * kScaleLog2 : kNeg;
+                s[n][i] = vis ? s[n][i] * scale_log2 : kNeg;
                 if (i < 2) mx_a = fmaxf(mx_a, s[n][i]);
                 else mx_b = fmaxf(mx_b, s[n][i]);
             }
@@ -1639,7 +1645,7 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
 
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block, KvInt8 q8, int64_t min_pos) {
+                     float* out, void* stream, bool block, KvInt8 q8, int64_t min_pos, bool causal) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || window <= 0 ||
         (head_dim != 128 && head_dim != 256) || pos0 < 0 || cap <= 0 || hi < pos0 + T || min_pos < 0 || min_pos > pos0 ||
         q8.fp4) {
@@ -1652,7 +1658,7 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     r.window = window;
     r.cap = cap;
     r.min_pos = min_pos;
-    r.causal = 0;
+    r.causal = causal ? 1 : 0;
     r.block = block ? 1 : 0;
     const int64_t lo = std::max<int64_t>(min_pos, pos0 - window + 1);
     r.base = (int) (lo / CHUNK);
@@ -1738,8 +1744,16 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
 
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, float* split_scratch, size_t split_floats,
-                     KvFar far_kv) {
+                     KvFar far_kv, int head_dim) {
     if (T <= 0) return;
+    if (head_dim != 128 && head_dim != 256) {
+        basalt::log::error("basalt", "gqa_prompt_attn: head_dim %d (128 or 256)", head_dim);
+        std::exit(1);
+    }
+    if (head_dim == 128 && (q8.k || q8.k8v5)) {
+        basalt::log::error("basalt", "gqa_prompt_attn: head_dim 128 is for the fp16 cache only");
+        std::exit(1);
+    }
     if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4) {
         basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout or cell count (an NVFP4 cache: kv4_to_int8 first)");
         std::exit(1);
@@ -1753,20 +1767,28 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
         else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
     } else {
-        static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
+        // The shared-memory opt-in is per device and per width (each instantiation has its own size).
+        static std::atomic<bool> raised256[64], raised128[64];
         const int dev = opt_in_device();
-        if (!raised[dev].load(std::memory_order_acquire)) {
-            if (cudaFuncSetAttribute(prompt_f16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmem16)) !=
-                cudaSuccess) {
+        auto raise = [&](auto kernel, std::atomic<bool>* flag, size_t bytes) {
+            if (flag[dev].load(std::memory_order_acquire)) return;
+            if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes) != cudaSuccess) {
                 basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
                 std::exit(1);
             }
-            raised[dev].store(true, std::memory_order_release);
-        }
+            flag[dev].store(true, std::memory_order_release);
+        };
         const int pb = PROWS / (n_head / n_kv);
         const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-        prompt_f16_kernel<<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
-                                                                         n_head, n_kv, pos0, T, out, far_kv, q8.cs);
+        if (head_dim == 128) {
+            raise(prompt_f16_kernel<128>, raised128, sizeof(PromptSmem16Hd<128>));
+            prompt_f16_kernel<128><<<grid, PNW * 32, sizeof(PromptSmem16Hd<128>), st>>>(
+                q, (const __half*) k_cache, (const __half*) v_cache, n_head, n_kv, pos0, T, out, far_kv, q8.cs);
+        } else {
+            raise(prompt_f16_kernel<256>, raised256, sizeof(PromptSmem16Hd<256>));
+            prompt_f16_kernel<256><<<grid, PNW * 32, sizeof(PromptSmem16Hd<256>), st>>>(
+                q, (const __half*) k_cache, (const __half*) v_cache, n_head, n_kv, pos0, T, out, far_kv, q8.cs);
+        }
     }
     check("gqa_prompt_attn");
 }

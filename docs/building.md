@@ -31,6 +31,7 @@ all: its C++ and CUDA sources, its kernels and its tests are skipped, which is m
 | ERNIE-5.5-Flash | `ernie55` |
 | Gemma 4 | `gemma4` |
 | GLM-5.3-Flash | `glm5next` |
+| Step-3.7-Flash | `step35` |
 
 ```sh
 cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next and Qwen4-35B-A3B only

@@ -34,6 +34,8 @@ class Arch:
     # only the vision projector section (vision/mmproj), written when --mmproj is given
     mmproj_only = False
     projector_type = ""
+    # a standalone MTP/NextN GGUF sidecar (--mtp-gguf), stored whole as mtp/gguf
+    mtp_gguf_ok = False
     # needs the model's Hugging Face directory (--hf-dir) for its license text and config.json
     needs_hf_dir = False
     # takes a DSpark drafter GGUF (--dspark) as the dspark/gguf section
@@ -55,6 +57,10 @@ class Arch:
     def mtp_layers(self, kv: dict) -> list[int]:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""
         return []
+
+    def mtp_gguf_meta(self, path, kv: dict):
+        """meta.mtp for a --mtp-gguf sidecar, or None when this architecture takes none."""
+        return None
 
     def hf_meta(self, hf_dir) -> dict:
         """Meta keys read from the Hugging Face directory (--hf-dir): the license text and the config."""
@@ -84,5 +90,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp, deepseek41, hy4flash, glm5next  # noqa: F401  (register themselves)
+    from . import qwen4exp, deepseek41, hy4flash, glm5next, step35  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

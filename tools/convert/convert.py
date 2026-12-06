@@ -37,6 +37,7 @@ Inputs
                      A pack made with --nvfp4 is checked by repeating its roundings
   --dspark FILE      deepseek41 only: the DSpark drafter GGUF, stored whole as the dspark/gguf section
   --mtp-source DIR   the draft layer's BF16 tensors from `mtp_fetch.py fetch --out DIR`; without it there is no drafter
+  --mtp-gguf FILE    a standalone MTP/NextN GGUF sidecar (Step35), stored whole as mtp/gguf
   --mtp-dense FILE   a tuned `mtp/dense` section (raw bytes, same layout as the source; needs --mtp-source); the packs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
                      With --sections-from and --checkpoint it replaces the mtp/dense copied from BASE (same size required)
@@ -790,13 +791,17 @@ def convert(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     base = None
     dry = getattr(a, "dry_run", False)
+    mtp_gguf_arg = getattr(a, "mtp_gguf", None)
     try:
         paths = source_paths(a.gguf)
     except S.ConvertError as e:
         die(str(e))
     arch = A.for_architecture(source_architecture(paths[0]))
+    if mtp_gguf_arg and not arch.mtp_gguf_ok:
+        die(f"{arch.name} packs take no --mtp-gguf")
     if not arch.side_sections:
-        given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
+        given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source),
+                                ("--mtp-gguf", mtp_gguf_arg and not arch.mtp_gguf_ok), ("--mtp-dense", a.mtp_dense),
                                 ("--draft-vocab", a.draft_vocab))
                  if v]
         if given:
@@ -818,12 +823,15 @@ def convert(a) -> None:
             die(f"{a.mmproj} is not a {arch.projector_type} projector GGUF")
     if a.sections_from:
         base = ModelFile(a.sections_from) if Path(a.sections_from).is_file() else die(f"missing input: {a.sections_from}")
-        if a.mtp_source or a.mtp_dense or a.draft_vocab or a.mmproj or a.no_vision or getattr(a, "dspark", None):
+        if a.mtp_source or mtp_gguf_arg or a.mtp_dense or a.draft_vocab or a.mmproj or a.no_vision or getattr(a, "dspark", None):
             die("--sections-from supplies the drafter and vision sections; do not combine it with "
-                "--mtp-source, --mtp-dense, --draft-vocab, --mmproj, --dspark or --no-vision")
+                "--mtp-source, --mtp-gguf, --mtp-dense, --draft-vocab, --mmproj, --dspark or --no-vision")
         base_meta = json.loads(base.read("meta"))
     mmproj = Path(a.mmproj) if a.mmproj else None
-    side = [Path(x) for x in (a.draft_vocab, a.mtp_dense) if x]
+    mtp_sidecar = Path(mtp_gguf_arg) if mtp_gguf_arg else None
+    if mtp_sidecar is not None and (a.mtp_source or a.mtp_dense or a.draft_vocab):
+        die("--mtp-gguf cannot be combined with --mtp-source, --mtp-dense or --draft-vocab")
+    side = [Path(x) for x in (a.draft_vocab, a.mtp_dense, mtp_gguf_arg) if x]
     if vision and base is None:
         side.append(mmproj if mmproj else Path("<--mmproj>"))
     for p in side:
@@ -860,9 +868,12 @@ def convert(a) -> None:
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
             dense = S.Dense(model, a.compat_bf16, arch)
-            # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
-            experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
+            # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section; a model's leading
+            # dense layers are not in the expert layout either (Step-3.7: layers 0-2)
+            expert_layers = sorted({int(n.split(".")[1]) for n in model.where if n.endswith("_exps.weight")})
+            experts = S.Experts(model, expert_layers) if expert_layers else None
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
+        mtp_sidecar_meta = arch.mtp_gguf_meta(mtp_sidecar, kv) if mtp_sidecar is not None else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
         if base is not None:
@@ -977,6 +988,8 @@ def convert(a) -> None:
                         job.chunks("mtp/experts", mtp.expert_chunks(), mtp.expert_bytes)
                 if draft_vocab is not None:
                     job.bytes("mtp/draft_vocab", draft_vocab)
+            if mtp_sidecar is not None:
+                job.file("mtp/gguf", mtp_sidecar)
             if arch.side_sections:
                 job.hc8()
             written = {e[0] for e in w.entries}
@@ -993,7 +1006,10 @@ def convert(a) -> None:
             if dspark is not None:
                 job.file("dspark/gguf", dspark)
 
-            sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else []) + ([dspark] if dspark else [])]
+            sources = [source_record(p) for p in model.paths
+                       + ([mmproj] if vision and base is None else [])
+                       + ([mtp_sidecar] if mtp_sidecar is not None else [])
+                       + ([dspark] if dspark else [])]
             meta = {
                 "format": "basalt", "version": 2, "name": a.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -1015,6 +1031,8 @@ def convert(a) -> None:
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
             }
+            if mtp_sidecar_meta is not None:
+                meta["mtp"] = mtp_sidecar_meta
             if mtp_gguf is not None:
                 meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
                                "sections": ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"],
@@ -1603,6 +1621,7 @@ def main():
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
     ap.add_argument("--out", help="the .basalt file to write")
     ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch")
+    ap.add_argument("--mtp-gguf", metavar="FILE", help="a standalone MTP/NextN GGUF sidecar, stored whole as mtp/gguf")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
     ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
     ap.add_argument("--name")

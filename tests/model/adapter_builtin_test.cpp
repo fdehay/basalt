@@ -87,6 +87,11 @@ int main() {
 #else
     expect("glm5next", false);
 #endif
+#ifdef BASALT_MODEL_STEP35
+    expect("step35", true);
+#else
+    expect("step35", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;

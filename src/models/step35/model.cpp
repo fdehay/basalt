@@ -1,0 +1,268 @@
+// src/models/step35/model.cpp - the Step-3.7-Flash load: the dense tensors to the GPU (milestone 1, T2.3 step A).
+#include "models/step35/model.hpp"
+#include "models/step35/session.hpp"
+
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+
+namespace basalt::models::step35 {
+namespace {
+
+constexpr int64_t kHeadDim = 128;        ///< attention.key_length == value_length
+constexpr int64_t kKvBytes = 2;          ///< fp16 K and V cache entries
+constexpr int64_t kTrainedContext = 262144;
+
+}  // namespace
+
+LoadBudget budget_of(const Pack& p, int64_t ctx) {
+    LoadBudget b;
+    for (const auto& [name, t] : p.tensors) b.dense_bytes += t.bytes;
+    for (const ExpertLayer& e : p.experts) b.experts_bytes += e.blob_bytes * (uint64_t) p.geo.n_expert;
+
+    // the KV layout comes from the pack's per-layer arrays: full layers keep every cell up to ctx, the sliding-window
+    // layers keep only the window's cells (a ring)
+    const Geometry& g = p.geo;
+    for (int l = 0; l < g.n_layers; ++l) {
+        const uint64_t per_cell = (uint64_t) g.n_head_kv[(size_t) l] * kHeadDim * 2 * kKvBytes;   // K and V
+        if (g.is_swa[(size_t) l]) b.kv_bytes_ring += per_cell * (uint64_t) g.window;
+        else b.kv_bytes_full += per_cell * (uint64_t) ctx;
+    }
+    return b;
+}
+
+bool is_dense_tensor(const std::string& name, int& layer) {
+    layer = -1;
+    if (name == "rope_freqs.weight") return false;              // identity: computed analytically (T1.1)
+    if (name.compare(0, 4, "blk.") != 0) return true;           // token_embd, output, output_norm
+    const size_t dot = name.find('.', 4);
+    if (dot == std::string::npos) return false;
+    layer = std::atoi(name.substr(4, dot - 4).c_str());
+    const std::string rest = name.substr(dot + 1);
+    // the routed experts are the only exclusions: they live in the experts section, not meta.tensors. The router
+    // (ffn_gate_inp, exp_probs_b) and the shared expert (shexp) are ordinary dense tensors and load with the rest.
+    if (rest.compare(0, 9, "ffn_gate_") == 0 || rest.compare(0, 8, "ffn_up_") == 0 || rest.compare(0, 9, "ffn_down_") == 0)
+        return rest.find("_exps") == std::string::npos;
+    return true;
+}
+
+StepModel::~StepModel() {
+    for (auto& [device, tier] : tiers_) {
+        core::OnDevice here(device);
+        tier.reset();
+    }
+    tiers_.clear();
+    for (auto& [name, t] : dense_) {
+        if (!t.ptr) continue;
+        core::OnDevice here(t.device);
+        cudaFree(t.ptr);
+    }
+    if (fd_ >= 0) platform::close_fd(fd_);
+}
+
+bool StepModel::open(const std::string& path, std::string& err) {
+    if (!open_pack(path, pack_, err)) return false;
+    path_ = path;
+    budget_ = budget_of(pack_, kTrainedContext);
+    desc_.arch = "step35";
+    desc_.n_layers = pack_.geo.n_layers;
+    desc_.n_embd = pack_.geo.n_embd;
+    desc_.n_expert = pack_.geo.n_expert;
+    desc_.n_expert_used = pack_.geo.n_used;
+    desc_.n_ff_exp = pack_.geo.n_ff_exp;
+    desc_.n_expert_shared = pack_.geo.n_ff_shexp;
+    desc_.n_vocab = pack_.geo.n_vocab;
+    desc_.context_length = pack_.geo.context_length;
+    desc_.expert_gate_up_type.assign((size_t) pack_.geo.n_layers, 0);
+    desc_.expert_down_type.assign((size_t) pack_.geo.n_layers, 0);
+    for (const ExpertLayer& e : pack_.experts) {
+        if (e.layer < 0 || e.layer >= pack_.geo.n_layers) continue;
+        desc_.expert_gate_up_type[(size_t) e.layer] = e.gu_type;
+        desc_.expert_down_type[(size_t) e.layer] = e.d_type;
+    }
+    if (fd_ < 0) fd_ = platform::open_fd_utf8(path_);
+    if (fd_ < 0) {
+        err = "cannot open " + path + " for reading";
+        return false;
+    }
+    return true;
+}
+
+bool StepModel::ensure_experts(std::string& err) {
+    if (!experts_.empty()) return true;
+    basalt::log::info("basalt step35", "reading the experts section into host memory (%.1f GiB)",
+                      (double) pack_.experts_range.bytes / (1024.0 * 1024.0 * 1024.0));
+    experts_.resize((size_t) pack_.experts_range.bytes);
+    if (!core::read_range(pack_.experts_range, experts_, err)) {
+        experts_.clear();
+        return false;
+    }
+    return true;
+}
+
+bool StepModel::ensure_tier(std::string& err) {
+    if (!ensure_experts(err)) return false;
+    std::vector<int> devices;
+    for (int l = 0; l < pack_.geo.n_layers; ++l) {
+        if (!pack_.geo.is_moe(l)) continue;
+        const int d = layer_device_.empty() ? 0 : layer_device_[(size_t) l];
+        if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
+    }
+    for (int d : devices) {
+        if (tiers_.count(d)) continue;
+        core::OnDevice here(d);
+        int slots = tier_slots_;
+        if (slots <= 0) {
+            uint64_t blob = 0;
+            for (const ExpertLayer& e : pack_.experts) blob = std::max<uint64_t>(blob, e.blob_bytes);
+            size_t free_b = 0, total_b = 0;
+            if (blob == 0 || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                err = "step35 tier: cannot size the VRAM cache";
+                return false;
+            }
+            slots = (int) std::max<uint64_t>(64, std::min<uint64_t>(2048, (uint64_t) free_b / 2 / blob));
+        }
+        auto tier = std::make_unique<Step35ExpertTier>(pack_, experts_, slots, err);
+        if (!tier->ok()) return false;
+        tiers_[d] = std::move(tier);
+    }
+    return true;
+}
+
+model::Result StepModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
+                              std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    (void) sessions;   // the session is made in attach(), once the reads have landed
+    if (req.paths.empty()) return {model::Status::Error, "step35: no model file was given"};
+    std::string err;
+    if (!open(req.paths.front(), err)) return {model::Status::Error, "step35: " + err};
+
+    // One card, or a two-card layer split (the second card takes the upper layers). The expert tier follows the
+    // layers; the head and the embedding stay on the main card. The standard SplitHooks cut chooses the split from
+    // the layer bytes and the cards' room; --diag-gpu-cut and --diag-gpu-same are its diagnostics.
+    split_context_ = req.max_context > 0 ? (int) std::min<int64_t>(req.max_context, 1 << 30) : 4096;
+    split_reserve_mib_ = req.vram_reserve_mib;
+    layer_device_.assign((size_t) pack_.geo.n_layers, 0);
+    if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() >= 2) {
+        if (!split_open(req.gpus, err)) return {model::Status::Error, "step35: " + err};
+    } else if (req.gpus.mode == program::GpuMode::Peer || req.gpus.mode == program::GpuMode::Tensor) {
+        return {model::Status::Error, "step35: only one GPU or a layer split is implemented"};
+    } else if (!req.gpus.cards.empty()) {
+        std::fill(layer_device_.begin(), layer_device_.end(), req.gpus.cards[0].device);
+    }
+
+    dense_file_ = reads.file_fd(fd_);
+    uint64_t total = 0;
+    for (const auto& [name, t] : pack_.tensors) {
+        int layer = -1;
+        if (!is_dense_tensor(name, layer)) continue;
+
+        DevTensor d;
+        d.type = t.type;
+        d.bytes = t.bytes;
+        d.shape = t.shape;
+        d.device = layer >= 0 ? layer_device_[(size_t) layer] : 0;
+        core::OnDevice here(d.device);
+        if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
+            // free what this call already allocated: a failed plan leaves no device memory behind
+            for (auto& [n, x] : dense_) {
+                if (!x.ptr) continue;
+                core::OnDevice undo(x.device);
+                cudaFree(x.ptr);
+            }
+            dense_.clear();
+            return {model::Status::Error, "step35: out of device memory loading " + name};
+        }
+
+        core::LoadItem it;
+        it.file = dense_file_;
+        it.off = t.offset;
+        it.bytes = t.bytes;
+        it.dev = d.ptr;
+        it.device = d.device;
+        it.conv = core::Conv::Copy;     // the bytes as stored: K-quants and F32 are read by the kernels as they are
+        reads.add(it);
+
+        total += d.bytes;
+        dense_.emplace(name, std::move(d));
+    }
+    basalt::log::info("basalt step35", "%zu dense tensors queued, %.2f GiB on the GPU", dense_.size(),
+                      (double) total / (1024.0 * 1024.0 * 1024.0));
+    return {};
+}
+
+model::SplitSpec StepModel::split_spec(const model::GpuCards& c) const {
+    model::SplitSpec s;
+    const int n = pack_.geo.n_layers;
+    s.layer.assign((size_t) n, 0);
+    // Every card keeps room for its expert tier (the slots are sized from what is left after the KV) and the CUDA
+    // context; the main card also holds the embedding and the output head. The floor covers the tier's minimum of 64
+    // slots of the largest expert blob plus a margin.
+    uint64_t max_blob = 0;
+    for (const ExpertLayer& e : pack_.experts) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
+    const uint64_t card_floor = std::max<uint64_t>(512ull << 20, 64 * max_blob + (32ull << 20));
+    s.fixed.assign(std::max<size_t>(1, c.cards.size()), card_floor);
+    s.room.assign(c.cards.size(), 0);
+    const int64_t ctx = split_context_;
+    for (const auto& [name, t] : pack_.tensors) {
+        int l = -1;
+        if (!is_dense_tensor(name, l)) continue;
+        if (l >= 0) {
+            s.layer[(size_t) l] += t.bytes;
+        } else {
+            s.fixed[0] += t.bytes;   // the embedding, the output head and its norm live on the main card
+        }
+    }
+    for (int l = 0; l < n; ++l) {
+        const int64_t cells = pack_.geo.is_swa[(size_t) l] ? pack_.geo.window + 8 : ctx;
+        s.layer[(size_t) l] += (uint64_t) (2 * cells * pack_.geo.n_head_kv[(size_t) l] * 128 * sizeof(uint16_t));
+    }
+    const uint64_t reserve = (uint64_t) std::max(split_reserve_mib_, 0) << 20;
+    for (size_t i = 0; i < c.cards.size(); ++i) {
+        core::OnDevice here(c.cards[i].device);
+        size_t free_b = 0, total_b = 0;
+        const uint64_t free_now = core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        const uint64_t keep = i == 0 ? reserve : 0;   // --vram-reserve-mib is the main card's
+        s.room[i] = free_now > keep ? free_now - keep : 0;
+    }
+    return s;
+}
+
+bool StepModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {
+    (void) err;
+    layer_device_.assign((size_t) pack_.geo.n_layers, devices.empty() ? 0 : devices[0]);
+    for (size_t i = 1; i < devices.size() && i < cut.first.size(); ++i) {
+        const int end = i + 1 < cut.first.size() ? cut.first[i + 1] : pack_.geo.n_layers;
+        for (int l = cut.first[i]; l < end; ++l) layer_device_[(size_t) l] = devices[i];
+    }
+    return true;
+}
+
+model::Result StepModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    (void) req;
+    (void) sessions;
+    // Checked here: the size and the type of every dense tensor against the pack's meta.tensors. The bytes themselves
+    // are not compared with the file yet (the read-back check is a separate step of T2.3).
+    for (const auto& [name, d] : dense_) {
+        const TensorRef* t = pack_.find(name);
+        if (!t || t->bytes != d.bytes || t->type != d.type)
+            return {model::Status::Error, "step35: dense tensor " + name + " does not match the pack"};
+        if (!d.ptr) return {model::Status::Error, "step35: dense tensor " + name + " was not placed"};
+    }
+    // The session is made here (start requires one). Its KV caches are sized from --max-context; the experts are read
+    // into host memory on the first request until the RAM tier lands.
+    const int ctx = req.max_context > 0 ? (int) std::min<int64_t>(req.max_context, 1 << 30) : 4096;
+    sessions.push_back(
+        std::make_unique<StepSession>(*this, req.paths.empty() ? path_ : req.paths.front(), ctx, layer_device_));
+    basalt::log::info("basalt step35", "dense weights on the GPU; session context %d", ctx);
+    return {};
+}
+
+}  // namespace basalt::models::step35

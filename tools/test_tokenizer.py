@@ -175,6 +175,19 @@ class PreTokenizer(unittest.TestCase):
         self.assertEqual(cfg["pre_patterns"], T.GLM4_PATTERNS)
         self.assertIn("CHATGLM4", cfg["pre_pattern_source"])
 
+    def test_deepseek_v3_is_the_qwen35_pattern(self):
+        qwen, deepseek = self.make("qwen35"), self.make("deepseek-v3")
+        self.assertFalse(deepseek.ignore_merges)
+        for text in CORPUS:
+            self.assertEqual(deepseek._split(text), qwen._split(text), text[:20])
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "deepseek-v3"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre_patterns"], [T.QWEN35_PATTERN])
+        self.assertIn("QWEN35", cfg["pre_pattern_source"])
+
 
 class Qwen4PreTokenizer(unittest.TestCase):
     """`qwen4`: Qwen3.5's split with ignore_merges (the checkpoint is tiktoken-encoded). Compared with the `tokenizers` library, the
