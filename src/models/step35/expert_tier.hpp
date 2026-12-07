@@ -8,6 +8,8 @@
 
 #include "models/step35/pack.hpp"
 
+#include <cuda_runtime.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -39,6 +41,9 @@ public:
     /// Makes `ids[0..k)` of `layer` resident and returns their device blobs in `out` (k <= 64). The pointers stay valid
     /// until the next begin_layer/begin_token. False with `err` when a slot cannot be found or a copy fails.
     bool begin_layer(int layer, const int32_t* ids, int k, const uint8_t** out, void* stream, std::string& err);
+    /// Makes the compute stream wait until output `i` of the last begin_layer has landed. Copies for later outputs
+    /// continue on the tier's own stream while the caller computes this one.
+    void wait_expert(int i, void* stream);
     /// The layer's experts are computed: their slots may be reused.
     void end_layer();
 
@@ -47,6 +52,7 @@ private:
         int layer = -1;
         int expert = -1;
         uint64_t last = 0;
+        uint64_t uses = 0;
         bool pinned = false;
         uint8_t* ptr = nullptr;
     };
@@ -54,9 +60,16 @@ private:
     const Pack& pack_;
     const std::vector<uint8_t>& host_;
     int device_ = 0;               ///< the card the slots were allocated on
+    uint8_t* arena_ = nullptr;     ///< one allocation for every slot, so a blob is not rounded up per slot
+    cudaStream_t copy_stream_ = nullptr;
+    cudaEvent_t sync_event_ = nullptr;
+    std::vector<cudaEvent_t> slot_event_;
     std::vector<Slot> slots_;
+    std::vector<int> out_slot_; ///< begin_layer's outputs -> slot, for wait_expert
     std::vector<int> index_;   ///< layer * n_expert + expert -> slot, -1 when not resident
     uint64_t clock_ = 0;
+    uint64_t steps_ = 0;
+    bool lfu_ = true;          ///< frequency-with-aging replacement instead of LRU
     bool ok_ = false;
     Stats stats_;
 };

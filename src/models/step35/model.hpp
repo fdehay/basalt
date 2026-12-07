@@ -101,6 +101,7 @@ private:
     int fd_ = -1;                       ///< the pack, open for the tensors' reads
     std::map<std::string, DevTensor> dense_;
     std::vector<uint8_t> experts_;      ///< the whole experts section, host memory
+    bool experts_pinned_ = false;       ///< experts_ is page-locked for asynchronous DMA
     std::map<int, std::unique_ptr<Step35ExpertTier>> tiers_;   ///< by CUDA device
     int tier_slots_ = -1;
     std::vector<int> layer_device_;     ///< [layer] the card that runs it

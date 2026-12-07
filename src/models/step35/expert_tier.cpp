@@ -4,11 +4,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace basalt::models::step35 {
 
 Step35ExpertTier::Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>& host, int slots, std::string& err)
     : pack_(pack), host_(host) {
+    if (const char* p = std::getenv("BASALT_STEP35_TIER_LFU")) lfu_ = std::atoi(p) != 0;
     cudaGetDevice(&device_);
     uint64_t blob = 0;
     for (const ExpertLayer& e : pack.experts) blob = std::max(blob, e.blob_bytes);
@@ -17,30 +19,44 @@ Step35ExpertTier::Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>&
         return;
     }
     slots_.resize((size_t) slots);
-    for (Slot& s : slots_) {
-        if (cudaMalloc(&s.ptr, blob) != cudaSuccess) {
-            err = "step35 tier: out of device memory for " + std::to_string(slots) + " expert slots";
-            for (Slot& undo : slots_) {
-                if (undo.ptr) cudaFree(undo.ptr);
-                undo.ptr = nullptr;
-            }
-            slots_.clear();
+    const size_t arena_bytes = (size_t) blob * (size_t) slots;
+    if (cudaMalloc(&arena_, arena_bytes) != cudaSuccess) {
+        err = "step35 tier: out of device memory for " + std::to_string(slots) + " expert slots";
+        slots_.clear();
+        return;
+    }
+    for (size_t i = 0; i < slots_.size(); ++i) slots_[i].ptr = arena_ + i * (size_t) blob;
+    index_.assign((size_t) pack.geo.n_layers * (size_t) pack.geo.n_expert, -1);
+    if (cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&sync_event_, cudaEventDisableTiming) != cudaSuccess) {
+        err = "step35 tier: cannot create the copy stream";
+        return;
+    }
+    slot_event_.resize(slots_.size(), nullptr);
+    for (cudaEvent_t& event : slot_event_) {
+        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
+            err = "step35 tier: cannot create a copy event";
             return;
         }
     }
-    index_.assign((size_t) pack.geo.n_layers * (size_t) pack.geo.n_expert, -1);
     ok_ = true;
 }
 
 Step35ExpertTier::~Step35ExpertTier() {
-    for (Slot& s : slots_) {
-        if (s.ptr) cudaFree(s.ptr);
+    for (cudaEvent_t event : slot_event_) {
+        if (event) cudaEventDestroy(event);
     }
+    if (sync_event_) cudaEventDestroy(sync_event_);
+    if (copy_stream_) cudaStreamDestroy(copy_stream_);
+    if (arena_) cudaFree(arena_);
 }
 
 void Step35ExpertTier::begin_token() {
     for (Slot& s : slots_) s.pinned = false;
     ++clock_;
+    if (lfu_ && ++steps_ % 16 == 0) {
+        for (Slot& s : slots_) s.uses >>= 1;
+    }
 }
 
 void Step35ExpertTier::end_layer() {
@@ -57,6 +73,13 @@ bool Step35ExpertTier::begin_layer(int layer, const int32_t* ids, int k, const u
         err = "step35 tier: a layer needs more experts than the tier has slots";
         return false;
     }
+    // The copy stream may recycle slots only after the compute stream has finished the previous layer's experts.
+    if (cudaEventRecord(sync_event_, (cudaStream_t) stream) != cudaSuccess ||
+        cudaStreamWaitEvent(copy_stream_, sync_event_, 0) != cudaSuccess) {
+        err = "step35 tier: cannot order the copy stream";
+        return false;
+    }
+    out_slot_.assign((size_t) k, -1);
     for (Slot& s : slots_) s.pinned = false;
     const ExpertLayer* el = nullptr;
     for (const ExpertLayer& e : pack_.experts) {
@@ -81,8 +104,10 @@ bool Step35ExpertTier::begin_layer(int layer, const int32_t* ids, int k, const u
             Slot& s = slots_[(size_t) slot];
             s.pinned = true;
             s.last = ++clock_;
+            ++s.uses;
             ++stats_.hits;
             out[i] = s.ptr;
+            out_slot_[(size_t) i] = slot;
             continue;
         }
         int victim = -1;
@@ -93,9 +118,13 @@ bool Step35ExpertTier::begin_layer(int layer, const int32_t* ids, int k, const u
             }
         }
         if (victim < 0) {
+            const auto colder = [&](size_t j, size_t v) {
+                if (lfu_ && slots_[j].uses != slots_[v].uses) return slots_[j].uses < slots_[v].uses;
+                return slots_[j].last < slots_[v].last;
+            };
             for (size_t j = 0; j < slots_.size(); ++j) {
                 if (slots_[j].pinned) continue;
-                if (victim < 0 || slots_[j].last < slots_[(size_t) victim].last) victim = (int) j;
+                if (victim < 0 || colder(j, (size_t) victim)) victim = (int) j;
             }
         }
         if (victim < 0) {
@@ -110,7 +139,8 @@ bool Step35ExpertTier::begin_layer(int layer, const int32_t* ids, int k, const u
             return false;
         }
         if (cudaMemcpyAsync(s.ptr, host_.data() + off, (size_t) el->blob_bytes, cudaMemcpyHostToDevice,
-                            (cudaStream_t) stream) != cudaSuccess) {
+                            copy_stream_) != cudaSuccess ||
+            cudaEventRecord(slot_event_[(size_t) victim], copy_stream_) != cudaSuccess) {
             err = "step35 tier: expert copy failed";
             return false;
         }
@@ -118,12 +148,21 @@ bool Step35ExpertTier::begin_layer(int layer, const int32_t* ids, int k, const u
         s.expert = e;
         s.pinned = true;
         s.last = ++clock_;
+        s.uses = 1;
         index_[key] = victim;
         ++stats_.misses;
         stats_.bytes_copied += el->blob_bytes;
         out[i] = s.ptr;
+        out_slot_[(size_t) i] = victim;
     }
     return true;
+}
+
+void Step35ExpertTier::wait_expert(int i, void* stream) {
+    if (i < 0 || i >= (int) out_slot_.size()) return;
+    const int slot = out_slot_[(size_t) i];
+    if (slot < 0 || slot >= (int) slot_event_.size() || !slot_event_[(size_t) slot]) return;
+    (void) cudaStreamWaitEvent((cudaStream_t) stream, slot_event_[(size_t) slot], 0);
 }
 
 }  // namespace basalt::models::step35

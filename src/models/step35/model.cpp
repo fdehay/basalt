@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
@@ -55,6 +56,10 @@ bool is_dense_tensor(const std::string& name, int& layer) {
 }
 
 StepModel::~StepModel() {
+    if (experts_pinned_) {
+        if (cudaHostUnregister(experts_.data()) != cudaSuccess) (void) cudaGetLastError();
+        experts_pinned_ = false;
+    }
     for (auto& [device, tier] : tiers_) {
         core::OnDevice here(device);
         tier.reset();
@@ -105,6 +110,18 @@ bool StepModel::ensure_experts(std::string& err) {
         experts_.clear();
         return false;
     }
+    const auto pin0 = std::chrono::steady_clock::now();
+    const cudaError_t pin = cudaHostRegister(experts_.data(), experts_.size(), cudaHostRegisterPortable);
+    const double pin_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin0).count();
+    if (pin == cudaSuccess) {
+        experts_pinned_ = true;
+        basalt::log::info("basalt step35", "pinned %.1f GiB of expert weights in %.2f s", experts_.size() /
+                          (1024.0 * 1024.0 * 1024.0), pin_s);
+    } else {
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt step35", "could not pin expert weights (%s); copies will be staged and slow",
+                          cudaGetErrorString(pin));
+    }
     return true;
 }
 
@@ -128,7 +145,14 @@ bool StepModel::ensure_tier(std::string& err) {
                 err = "step35 tier: cannot size the VRAM cache";
                 return false;
             }
-            slots = (int) std::max<uint64_t>(64, std::min<uint64_t>(2048, (uint64_t) free_b / 2 / blob));
+            int pct = 95;
+            if (const char* e = std::getenv("BASALT_STEP35_TIER_PCT")) pct = std::atoi(e);
+            pct = std::max(10, std::min(98, pct));
+            slots = (int) std::max<uint64_t>(64, std::min<uint64_t>(2048, (uint64_t) free_b * pct / 100 / blob));
+            basalt::log::info("basalt step35",
+                              "expert tier device %d: %d slots, %.2f GiB (%.2f GiB free, %d%% used, blob %.2f MiB)",
+                              d, slots, slots * (double) blob / (1024.0 * 1024.0 * 1024.0),
+                              free_b / (1024.0 * 1024.0 * 1024.0), pct, blob / (1024.0 * 1024.0));
         }
         auto tier = std::make_unique<Step35ExpertTier>(pack_, experts_, slots, err);
         if (!tier->ok()) return false;

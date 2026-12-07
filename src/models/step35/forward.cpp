@@ -14,7 +14,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -72,6 +75,41 @@ struct ExpertSource {
     const uint8_t* host = nullptr;         ///< the whole experts section in host memory (the full forward)
 };
 
+using ProfClock = std::chrono::steady_clock;
+
+bool prof_enabled() {
+    static const bool on = std::getenv("BASALT_STEP35_PROFILE") != nullptr;
+    return on;
+}
+
+double prof_ms(ProfClock::time_point a, ProfClock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+// One line per forward. This is deliberately local to the experiment: no aggregation, no effect unless the
+// environment asks for it.
+struct Prof {
+    bool on = prof_enabled();
+    bool done = false;
+    int T = 0;
+    int layers = 0;
+    ProfClock::time_point start = ProfClock::now();
+    double moe = 0, pre = 0, tier = 0, sync = 0, accum = 0, combine = 0, lout = 0;
+    uint64_t experts = 0, syncs = 0, misses = 0, bytes = 0;
+
+    ~Prof() {
+        if (!on || !done) return;
+        const double total = prof_ms(start, ProfClock::now());
+        std::fprintf(stderr,
+                     "step35 profile T=%d layers=%d total_ms=%.3f moe_ms=%.3f other_ms=%.3f pre_ms=%.3f "
+                     "tier_ms=%.3f sync_ms=%.3f accum_ms=%.3f combine_ms=%.3f "
+                     "lout_ms=%.3f experts=%llu syncs=%llu tier_misses=%llu tier_GiB=%.3f\n",
+                     T, layers, total, moe, total - moe, pre, tier, sync, accum, combine, lout,
+                     (unsigned long long) experts, (unsigned long long) syncs, (unsigned long long) misses,
+                     bytes / 1073741824.0);
+    }
+};
+
 bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, const int32_t* tokens, int T,
                  int n_layers, const ExpertSource& es, PrefixOutput* prefix, std::vector<float>* logits, KvCache* kv,
                  int64_t pos0, Step35ExpertTier* tier, const std::vector<int>* layer_devices,
@@ -103,6 +141,9 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
         if (layer_tiers) return l < (int) layer_tiers->size() ? (*layer_tiers)[(size_t) l] : nullptr;
         return tier && tier->device() == dev_of(l) ? tier : nullptr;
     };
+    Prof prof;
+    prof.T = T;
+    prof.layers = n_layers;
     try {
         int cur = dev_of(0);
         if (!ck(cudaSetDevice(cur), "device", err)) return false;
@@ -293,10 +334,15 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             }
 
             // MoE: the residual into the FFN, the router, the shared expert and the routed experts
-            std::vector<float> ffn_inp((size_t) T * D);
-            if (!ck(cudaMemcpyAsync(ffn_inp.data(), x.p, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToHost, st),
-                    "ffn_inp", err))
-                return false;
+            const auto prof_moe0 = ProfClock::now();
+            std::vector<float> ffn_inp;
+            if (prefix) {
+                ffn_inp.resize((size_t) T * D);
+                if (!ck(cudaMemcpyAsync(ffn_inp.data(), x.p, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToHost,
+                                        st),
+                        "ffn_inp", err))
+                    return false;
+            }
             basalt::kernels::rms_norm_rows((const float*) x.p, (const float*) ffn_norm->ptr, (float*) xn.p, T, D,
                                            p.geo.rms_eps, st);
             if (prefix) {
@@ -334,7 +380,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
 
             const float clamp_exp = p.geo.clamp_exp[(size_t) l];
             const float clamp_shexp = p.geo.clamp_shexp[(size_t) l];
-            Dev logits_d, ids_d, weights_d, sgate, sup, sh, rh, hq, shared_dev, y, blob_d;
+            Dev logits_d, ids_d, weights_d, sgate, sup, sh, rh, hq, shared_dev, y, moe_dev, blob_d;
             if (!alloc(logits_d, (size_t) T * NE * sizeof(float), "logits", err) ||
                 !alloc(ids_d, (size_t) T * K * sizeof(int32_t), "ids", err) ||
                 !alloc(weights_d, (size_t) T * K * sizeof(float), "weights", err) ||
@@ -343,6 +389,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 !alloc(hq, basalt::kernels::native_q8_1_bytes(FF, T), "hq", err) ||
                 !alloc(shared_dev, (size_t) T * D * sizeof(float), "shared", err) ||
                 !alloc(y, (size_t) D * sizeof(float), "y", err) ||
+                !alloc(moe_dev, (size_t) T * D * sizeof(float), "moe", err) ||
                 (clamp_shexp > 0.0f && !alloc(sh, (size_t) T * FF * sizeof(float), "sh", err)) ||
                 (clamp_exp > 0.0f && !alloc(rh, (size_t) FF * sizeof(float), "rh", err)))
                 return false;
@@ -357,13 +404,9 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             basalt::kernels::router((const float*) xn.p, (const float*) router_w->ptr, (const float*) router_b->ptr, T, ra,
                                     (float*) logits_d.p, (int32_t*) ids_d.p, (float*) weights_d.p, st);
             std::vector<int32_t> host_ids((size_t) T * K);
-            std::vector<float> host_w((size_t) T * K);
             if (!ck(cudaMemcpyAsync(host_ids.data(), ids_d.p, host_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost,
                                     st),
-                    "ids", err) ||
-                !ck(cudaMemcpyAsync(host_w.data(), weights_d.p, host_w.size() * sizeof(float), cudaMemcpyDeviceToHost,
-                                    st),
-                    "weights", err))
+                    "ids", err))
                 return false;
 
             basalt::kernels::native_quantize_q8_1((const float*) xn.p, xq.p, D, T, st);
@@ -378,25 +421,40 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                                                              st);
             }
             basalt::kernels::native_mmvq(sd->type, sd->ptr, hq.p, (float*) shared_dev.p, FF, D, T, st);
-            std::vector<float> shared((size_t) T * D);
-            if (!ck(cudaMemcpyAsync(shared.data(), shared_dev.p, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToHost,
-                                    st),
-                    "shared", err))
-                return false;
+            std::vector<float> shared;
+            if (prefix) {
+                shared.resize((size_t) T * D);
+                if (!ck(cudaMemcpyAsync(shared.data(), shared_dev.p, (size_t) T * D * sizeof(float),
+                                        cudaMemcpyDeviceToHost, st),
+                        "shared", err))
+                    return false;
+            }
 
             std::vector<const uint8_t*> tier_blobs;
+            double prof_tier_ms = 0;
             if (tier_l) {
                 tier_blobs.resize((size_t) T * K);
-                if (!tier_l->begin_layer(l, host_ids.data(), T * K, tier_blobs.data(), st, err)) return false;
+                const auto tier_stats0 = tier_l->stats();
+                const auto prof_tier0 = ProfClock::now();
+                const bool tier_ok = tier_l->begin_layer(l, host_ids.data(), T * K, tier_blobs.data(), st, err);
+                if (prof.on) {
+                    prof_tier_ms = prof_ms(prof_tier0, ProfClock::now());
+                    prof.tier += prof_tier_ms;
+                    const auto tier_stats1 = tier_l->stats();
+                    prof.misses += tier_stats1.misses - tier_stats0.misses;
+                    prof.bytes += tier_stats1.bytes_copied - tier_stats0.bytes_copied;
+                }
+                if (!tier_ok) return false;
             }
-            std::vector<float> moe((size_t) T * D, 0.0f);
+            if (prof.on) prof.pre += prof_ms(prof_moe0, ProfClock::now()) - prof_tier_ms;
+
+            if (!ck(cudaMemsetAsync(moe_dev.p, 0, (size_t) T * D * sizeof(float), st), "moe zero", err))
+                return false;
             const size_t xq_col = basalt::kernels::native_q8_1_bytes(D, 1);
-            std::vector<float> hy((size_t) D);
             for (int t = 0; t < T; ++t) {
                 const uint8_t* xt = (const uint8_t*) xq.p + (size_t) t * xq_col;
                 for (int kk = 0; kk < K; ++kk) {
                     const int e = host_ids[(size_t) t * K + kk];
-                    const float w = host_w[(size_t) t * K + kk];
                     const uint8_t* blob = nullptr;
                     if (tier_l) {
                         blob = tier_blobs[(size_t) t * K + kk];
@@ -404,40 +462,61 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                         blob = es.prefix_dev + (size_t) e * el->blob_bytes;
                     } else {
                         const uint8_t* src = es.host + el->offset + (size_t) e * el->blob_bytes;
-                        if (!ck(cudaMemcpyAsync(blob_d.p, src, el->blob_bytes, cudaMemcpyHostToDevice, st), "expert", err))
+                        if (!ck(cudaMemcpyAsync(blob_d.p, src, el->blob_bytes, cudaMemcpyHostToDevice, st),
+                                "expert", err))
                             return false;
                         blob = (const uint8_t*) blob_d.p;
                     }
+                    if (tier_l) tier_l->wait_expert(t * K + kk, st);
                     basalt::kernels::native_mmvq(el->gu_type, blob, xt, (float*) sgate.p, D, FF, 1, st);
                     basalt::kernels::native_mmvq(el->gu_type, blob + gate_bytes, xt, (float*) sup.p, D, FF, 1, st);
                     if (clamp_exp > 0.0f) {
-                        kernels::swiglu_postclamp((const float*) sgate.p, (const float*) sup.p, clamp_exp, (float*) rh.p,
-                                                  FF, st);
+                        kernels::swiglu_postclamp((const float*) sgate.p, (const float*) sup.p, clamp_exp,
+                                                  (float*) rh.p, FF, st);
                         basalt::kernels::native_quantize_q8_1((const float*) rh.p, hq.p, FF, 1, st);
                     } else {
-                        basalt::kernels::native_swiglu_quantize_q8_1((const float*) sgate.p, (const float*) sup.p, hq.p,
-                                                                     FF, 1, st);
+                        basalt::kernels::native_swiglu_quantize_q8_1((const float*) sgate.p, (const float*) sup.p,
+                                                                     hq.p, FF, 1, st);
                     }
-                    basalt::kernels::native_mmvq(el->d_type, blob + 2 * gate_bytes, hq.p, (float*) y.p, FF, D, 1, st);
-                    if (!ck(cudaMemcpyAsync(hy.data(), y.p, (size_t) D * sizeof(float), cudaMemcpyDeviceToHost, st), "y",
-                            err) ||
-                        !ck(cudaStreamSynchronize(st), "y sync", err))
-                        return false;
-                    for (int d = 0; d < D; ++d) moe[(size_t) t * D + d] += w * hy[(size_t) d];
+                    basalt::kernels::native_mmvq(el->d_type, blob + 2 * gate_bytes, hq.p, (float*) y.p, FF, D, 1,
+                                                 st);
+                    const auto prof_accum0 = ProfClock::now();
+                    basalt::kernels::add_scaled((float*) moe_dev.p + (size_t) t * D, (const float*) y.p,
+                                                (const float*) weights_d.p + (size_t) t * K + kk, D, st);
+                    if (prof.on) {
+                        prof.accum += prof_ms(prof_accum0, ProfClock::now());
+                        ++prof.experts;
+                    }
                 }
             }
             if (tier_l) tier_l->end_layer();
-            std::vector<float> lout((size_t) T * D);
-            for (size_t i = 0; i < lout.size(); ++i) lout[i] = ffn_inp[i] + moe[i] + shared[i];
             if (prefix) {
+                std::vector<float> moe((size_t) T * D);
+                const auto prof_sync0 = ProfClock::now();
+                if (!ck(cudaMemcpyAsync(moe.data(), moe_dev.p, moe.size() * sizeof(float), cudaMemcpyDeviceToHost, st),
+                        "moe", err) ||
+                    !ck(cudaStreamSynchronize(st), "moe sync", err))
+                    return false;
+                if (prof.on) {
+                    prof.sync += prof_ms(prof_sync0, ProfClock::now());
+                    ++prof.syncs;
+                }
+                const auto prof_combine0 = ProfClock::now();
+                std::vector<float> lout((size_t) T * D);
+                for (size_t i = 0; i < lout.size(); ++i) lout[i] = ffn_inp[i] + moe[i] + shared[i];
+                if (prof.on) prof.combine += prof_ms(prof_combine0, ProfClock::now());
                 prefix->moe = std::move(moe);
                 prefix->shared = std::move(shared);
                 prefix->lout = lout;
                 return true;   // the prefix stops after layer 3
             }
-            if (!ck(cudaMemcpyAsync(x.p, lout.data(), (size_t) T * D * sizeof(float), cudaMemcpyHostToDevice, st), "lout",
-                    err))
-                return false;
+            const auto prof_lout0 = ProfClock::now();
+            basalt::kernels::add_inplace((float*) x.p, (const float*) moe_dev.p, (int64_t) T * D, st);
+            basalt::kernels::add_inplace((float*) x.p, (const float*) shared_dev.p, (int64_t) T * D, st);
+            if (prof.on) {
+                prof.lout += prof_ms(prof_lout0, ProfClock::now());
+                prof.moe += prof_ms(prof_moe0, ProfClock::now());
+            }
         }
 
         // the head and the embedding live on the main card
@@ -474,6 +553,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 "logits", err) ||
             !ck(cudaStreamSynchronize(st), "logits sync", err))
             return false;
+        prof.done = true;
         return true;
     } catch (const std::exception& e) {
         err = std::string("step35 forward: ") + e.what();
