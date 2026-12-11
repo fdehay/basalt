@@ -92,8 +92,14 @@ well inside the 0.06% spread measured earlier the same day.
 pinned buffer per card. The shared-expert work it overlaps is too small to matter. The per-layer
 host wait itself is not removable — the layer's copies need that layer's ids.
 
-**What this does not disprove:** the host is still the bottleneck (one core at ~100%, GPU
-alternating busy/idle). The lever is bytes copied, not where the host waits.
+**Rollback:** the change was never committed, so there is no revert commit to look for. It lived
+only in the working tree and was discarded with `git checkout -- src/models/step35/forward.cpp`.
+`git diff 375e909db HEAD -- src/` is empty: no engine source differs from `375e909db`. The two
+builds that measured it (`base-*` and `p0-*` under `/tmp/opencode/ab/`) are the only trace.
+
+**What this does not disprove:** the host is still busy (one core at ~100%, GPU alternating
+busy/idle). The profile attribution above shows why — it is waiting on PCIe, not launching. The
+lever is bytes copied, not where the host waits.
 
 ---
 
