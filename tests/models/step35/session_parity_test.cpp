@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -208,12 +209,20 @@ int main(int argc, char** argv) {
         return true;
     };
     basalt::models::step35::StepSession ring8(model, pack, 600), ring7(model, pack, 600);
-    if (!ring8.prepare().ok() || !ring7.prepare().ok() || !fill(ring8, 8) || !fill(ring7, 7)) {
+    if (!ring8.prepare().ok() || !ring7.prepare().ok() || !fill(ring8, 520) || !fill(ring7, 7)) {
         std::printf("ring setup failed\n");
         return 1;
     }
     int32_t ring_tok = 11111;
     std::vector<float> dec8((size_t) vocab), dec7((size_t) vocab);
+    // The single request skips its intermediate heads; the 7-row requests retain each final head.
+    if (!ring8.copy_logits(7, dec8.data()).ok() || !ring7.copy_logits(1, dec7.data()).ok()) {
+        std::printf("ring prefill last row unavailable\n");
+        return 1;
+    }
+    const Diff d_ring_prefill = diff_of(dec8, dec7);
+    report("SWA ring: final prefill row", d_ring_prefill);
+    if (d_ring_prefill.max_abs > 1e-4) ++g_fail;
     basalt::model::DecodeRequest d8;
     d8.tokens = &ring_tok;
     d8.n_tokens = 1;
@@ -243,12 +252,30 @@ int main(int argc, char** argv) {
     ds.pos = T + 1;
     ds.sampling = &sp;
     ds.next_token = &sampled;
+    sp.penalty_last_n = T;
+    sp.penalty_repeat = 1.1f;
+    ds.history = toks.data();
+    ds.history_len = T;
     const auto rs = sessions[0]->decode_window(ds);
-    if (!rs.ok() || sampled < 0 || sampled >= vocab) {
-        std::printf("sampled decode failed: %s (token %d)\n", rs.message.c_str(), sampled);
+    // Requesting logits forces the old download/upload sampler path on the second session.
+    int32_t sampled_host = -1;
+    std::vector<float> sampled_logits((size_t) vocab), device_logits((size_t) vocab);
+    dr.next_token = nullptr;
+    if (!chunked.decode_window(dr).ok()) {
+        std::printf("sampled decode reference setup failed\n");
+        return 1;
+    }
+    ds.next_token = &sampled_host;
+    ds.logits = sampled_logits.data();
+    const auto rh = chunked.decode_window(ds);
+    const auto rl = sessions[0]->copy_logits(0, device_logits.data());
+    if (!rs.ok() || !rh.ok() || !rl.ok() || sampled < 0 || sampled >= vocab || sampled != sampled_host ||
+        std::memcmp(sampled_logits.data(), device_logits.data(), (size_t) vocab * sizeof(float)) != 0) {
+        std::printf("sampled decode mismatch: device=%d host=%d (%s / %s / %s)\n", sampled, sampled_host,
+                    rs.message.c_str(), rh.message.c_str(), rl.message.c_str());
         ++g_fail;
     } else {
-        std::printf("sampled decode: token %d\n", sampled);
+        std::printf("sampled decode: device and host token %d, logits bitwise identical\n", sampled);
     }
 
     // a new conversation in the same session starts at position 0: the KV cells are overwritten, and the last row must be

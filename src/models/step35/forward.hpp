@@ -5,12 +5,29 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace basalt::models::step35 {
 
 class Step35ExpertTier;
+
+/// Persistent device scratch for the forward. One fixed arena per card; consecutive steps never free or reallocate it.
+class ForwardWorkspace {
+public:
+    ForwardWorkspace();
+    ~ForwardWorkspace();
+    ForwardWorkspace(const ForwardWorkspace&) = delete;
+    ForwardWorkspace& operator=(const ForwardWorkspace&) = delete;
+    bool allocate(size_t bytes, void** out, std::string& err);
+    void reset();
+    size_t mark(int device) const;
+    void rewind(int device, size_t mark);
+    struct Arena;
+private:
+    std::map<int, std::unique_ptr<Arena>> arenas_;
+};
 
 /// The layer-3 boundary of the prefix: the residual into the FFN, the FFN's input, the routed and shared outputs, and
 /// the layer output (residual + routed + shared). Token-major [T][4096] float each.
@@ -34,7 +51,8 @@ bool forward_prefix(const Pack& p, const std::map<std::string, DevTensor>& dense
 bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, const int32_t* tokens, int T,
                   const uint8_t* experts_host, std::vector<float>& logits, std::string& err,
                   Step35ExpertTier* tier = nullptr, const std::vector<int>* layer_devices = nullptr,
-                  const std::vector<Step35ExpertTier*>* layer_tiers = nullptr);
+                  const std::vector<Step35ExpertTier*>* layer_tiers = nullptr,
+                  ForwardWorkspace* workspace = nullptr);
 
 /// The session's KV caches: full-attention layers hold `max_context` cells; sliding-window layers a `cap`-cell ring
 /// (window + the largest step, so a chunk's future tokens never overwrite the past its earlier rows still read).
@@ -52,13 +70,24 @@ bool kv_alloc(const Pack& p, int max_context, KvCache& kv, std::string& err,
               const std::vector<int>* layer_devices = nullptr);
 void kv_free(KvCache& kv);
 
+/// Optional single-row decode sink. The logits and pick buffers belong to the session on the head GPU.
+struct DeviceSample {
+    float* logits;
+    int32_t* pick;
+    int32_t* host_pick;
+    const kernels::SamplerParams& params;
+    const int32_t* history;
+    int history_len;
+};
+
 /// One step of the session: T tokens at positions pos0..pos0+T-1 (T <= 8), writing their K/V into `kv` and reading
 /// the past from it, then the output norm and head. `logits` receives T rows of n_vocab floats. `experts_host` is the
-/// pack's whole experts section in host memory. False with `err` on a missing tensor or a CUDA error.
+/// pack's whole experts section in host memory. With `want_logits` false, only update KV and clear `logits`.
 bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, KvCache& kv,
                   const uint8_t* experts_host, const int32_t* tokens, int T, int64_t pos0,
                   std::vector<float>& logits, std::string& err, Step35ExpertTier* tier = nullptr,
                   const std::vector<int>* layer_devices = nullptr,
-                  const std::vector<Step35ExpertTier*>* layer_tiers = nullptr);
+                  const std::vector<Step35ExpertTier*>* layer_tiers = nullptr,
+                  ForwardWorkspace* workspace = nullptr, bool want_logits = true, const DeviceSample* sample = nullptr);
 
 }  // namespace basalt::models::step35

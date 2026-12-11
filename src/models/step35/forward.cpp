@@ -1,13 +1,16 @@
 // src/models/step35/forward.cpp - the Step-3.7-Flash forward: a validated prefix and the full model.
 #include "models/step35/forward.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/log.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "models/step35/expert_tier.hpp"
 #include "models/step35/kernels/ops.hpp"
 
@@ -35,7 +38,7 @@ constexpr int DENSE_FF = 11264;
 
 struct Dev {
     void* p = nullptr;
-    ~Dev() { if (p) cudaFree(p); }
+    ~Dev() = default;   // the arena owns the allocation
     Dev() = default;
     Dev(const Dev&) = delete;
     Dev& operator=(const Dev&) = delete;
@@ -47,8 +50,18 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
+thread_local ForwardWorkspace* active_workspace = nullptr;
+
 bool alloc(Dev& d, size_t bytes, const char* what, std::string& err) {
-    return ck(cudaMalloc(&d.p, bytes), what, err);
+    if (!active_workspace) {
+        err = std::string(what) + ": no forward workspace";
+        return false;
+    }
+    return active_workspace->allocate(bytes, &d.p, err);
+}
+
+void free_dev(void*& p) {
+    p = nullptr;   // persistent scratch is released with its owning workspace, not with a temporary buffer
 }
 
 struct Streams {
@@ -78,42 +91,120 @@ struct ExpertSource {
 using ProfClock = std::chrono::steady_clock;
 
 bool prof_enabled() {
-    static const bool on = std::getenv("BASALT_STEP35_PROFILE") != nullptr;
-    return on;
+    return basalt::core::diagnostics().profile;
 }
 
 double prof_ms(ProfClock::time_point a, ProfClock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
-// One line per forward. This is deliberately local to the experiment: no aggregation, no effect unless the
-// environment asks for it.
+// One line per forward when --diag-step35-profile is set.
 struct Prof {
+    static constexpr int kRegions = 4;
     bool on = prof_enabled();
     bool done = false;
+    bool events_ok = true;
     int T = 0;
     int layers = 0;
     ProfClock::time_point start = ProfClock::now();
     double moe = 0, pre = 0, tier = 0, sync = 0, accum = 0, combine = 0, lout = 0;
+    struct DeviceEvents {
+        double gpu[kRegions]{};
+        bool open[kRegions]{};
+        cudaEvent_t begin_event[kRegions]{};
+        cudaEvent_t end_event[kRegions]{};
+    };
+    std::map<int, DeviceEvents> devices;
     uint64_t experts = 0, syncs = 0, misses = 0, bytes = 0;
+    cudaError_t finish_status = cudaSuccess;
 
+    DeviceEvents& events_for_current_device() {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        return devices[dev];
+    }
+    void begin(int region, cudaStream_t stream) {
+        if (!on || !events_ok) return;
+        DeviceEvents& events = events_for_current_device();
+        if (events.open[region]) return;
+        if (!events.begin_event[region] && cudaEventCreate(&events.begin_event[region]) != cudaSuccess) {
+            events_ok = false;
+            return;
+        }
+        const cudaError_t status = cudaEventRecord(events.begin_event[region], stream);
+        if (status != cudaSuccess) {
+            basalt::log::warn("basalt step35", "profile: event start failed: %s", cudaGetErrorString(status));
+            events_ok = false;
+            return;
+        }
+        events.open[region] = true;
+    }
+    void end(int region, cudaStream_t stream) {
+        if (!on || !events_ok) return;
+        DeviceEvents& events = events_for_current_device();
+        if (!events.open[region]) return;
+        if (!events.end_event[region] && cudaEventCreate(&events.end_event[region]) != cudaSuccess) {
+            events_ok = false;
+            return;
+        }
+        const cudaError_t status = cudaEventRecord(events.end_event[region], stream);
+        if (status != cudaSuccess) {
+            basalt::log::warn("basalt step35", "profile: event end failed: %s", cudaGetErrorString(status));
+            events_ok = false;
+            return;
+        }
+        events.open[region] = false;
+    }
+    void finish(Streams&, cudaError_t status) {
+        if (!on) return;
+        // Report only after the local buffers and streams have been destroyed: those calls can wait for all queued work.
+        done = status == cudaSuccess;
+        finish_status = status;
+    }
     ~Prof() {
-        if (!on || !done) return;
-        const double total = prof_ms(start, ProfClock::now());
-        std::fprintf(stderr,
-                     "step35 profile T=%d layers=%d total_ms=%.3f moe_ms=%.3f other_ms=%.3f pre_ms=%.3f "
-                     "tier_ms=%.3f sync_ms=%.3f accum_ms=%.3f combine_ms=%.3f "
-                     "lout_ms=%.3f experts=%llu syncs=%llu tier_misses=%llu tier_GiB=%.3f\n",
-                     T, layers, total, moe, total - moe, pre, tier, sync, accum, combine, lout,
-                     (unsigned long long) experts, (unsigned long long) syncs, (unsigned long long) misses,
-                     bytes / 1073741824.0);
+        if (!on) return;
+        if (done) {
+            if (events_ok) {
+                for (auto& [dev, events] : devices) {
+                    core::OnDevice here(dev);
+                    for (int i = 0; i < kRegions; ++i) {
+                        float ms = 0;
+                        if (events.begin_event[i] && events.end_event[i] &&
+                            cudaEventElapsedTime(&ms, events.begin_event[i], events.end_event[i]) == cudaSuccess)
+                            events.gpu[i] += ms;
+                    }
+                }
+            }
+            double gpu[kRegions]{};
+            for (const auto& [dev, events] : devices) {
+                (void) dev;
+                for (int i = 0; i < kRegions; ++i) gpu[i] += events.gpu[i];
+            }
+            const double total = prof_ms(start, ProfClock::now());
+            basalt::log::info("basalt step35",
+                              "profile T=%d layers=%d status=%s total_ms=%.3f moe_host_ms=%.3f non_moe_host_ms=%.3f "
+                              "attn_dense_gpu_ms=%.3f moe_setup_gpu_ms=%.3f expert_gpu_ms=%.3f head_gpu_ms=%.3f "
+                              "event_ms=%.3f pre_ms=%.3f tier_ms=%.3f sync_ms=%.3f accum_ms=%.3f combine_ms=%.3f "
+                              "lout_ms=%.3f experts=%llu syncs=%llu tier_misses=%llu tier_GiB=%.3f",
+                              T, layers, finish_status == cudaSuccess ? "ok" : cudaGetErrorString(finish_status), total, moe, total - moe,
+                              gpu[0], gpu[1], gpu[2], gpu[3], gpu[0] + gpu[1] + gpu[2] + gpu[3],
+                              pre, tier, sync, accum, combine, lout, (unsigned long long) experts,
+                              (unsigned long long) syncs, (unsigned long long) misses, bytes / 1073741824.0);
+        }
+        for (auto& [dev, events] : devices) {
+            core::OnDevice here(dev);
+            for (int i = 0; i < kRegions; ++i) {
+                if (events.begin_event[i]) cudaEventDestroy(events.begin_event[i]);
+                if (events.end_event[i]) cudaEventDestroy(events.end_event[i]);
+            }
+        }
     }
 };
 
 bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, const int32_t* tokens, int T,
                  int n_layers, const ExpertSource& es, PrefixOutput* prefix, std::vector<float>* logits, KvCache* kv,
                  int64_t pos0, Step35ExpertTier* tier, const std::vector<int>* layer_devices,
-                 const std::vector<Step35ExpertTier*>* layer_tiers, std::string& err) {
+                 const std::vector<Step35ExpertTier*>* layer_tiers, std::string& err, ForwardWorkspace* workspace, const DeviceSample* sample = nullptr) {
     if (T <= 0 || T > 8) {
         err = "step35 forward: T must be 1..8";
         return false;
@@ -141,6 +232,16 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
         if (layer_tiers) return l < (int) layer_tiers->size() ? (*layer_tiers)[(size_t) l] : nullptr;
         return tier && tier->device() == dev_of(l) ? tier : nullptr;
     };
+    ForwardWorkspace local_workspace;
+    ForwardWorkspace& scratch_workspace = workspace ? *workspace : local_workspace;
+    struct WorkspaceGuard {
+        ForwardWorkspace* previous;
+        explicit WorkspaceGuard(ForwardWorkspace& next) : previous(active_workspace) {
+            active_workspace = &next;
+            next.reset();
+        }
+        ~WorkspaceGuard() { active_workspace = previous; }
+    } workspace_guard(scratch_workspace);
     Prof prof;
     prof.T = T;
     prof.layers = n_layers;
@@ -193,8 +294,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
 
         basalt::kernels::iq_embed_rows(emb->type, emb->ptr, basalt::kernels::iq_row_bytes(emb->type, D),
                                        (const int32_t*) d_tokens.p, T, D, (float*) x.p, st);
-        cudaFree(d_tokens.p);   // the embedding was the only use of the token ids
-        d_tokens.p = nullptr;
+        free_dev(d_tokens.p);   // the embedding was the only use of the token ids
 
         int max_nh = 0;
         for (int l = 0; l < n_layers; ++l) max_nh = std::max(max_nh, p.geo.n_head[(size_t) l]);
@@ -209,8 +309,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 std::vector<float> hx((size_t) T * D);
                 if (!ck(cudaMemcpy(hx.data(), x.p, hx.size() * sizeof(float), cudaMemcpyDeviceToHost), "split read", err))
                     return false;
-                cudaFree(x.p);
-                x.p = nullptr;
+                free_dev(x.p);
                 if (!ck(cudaSetDevice(dev), "split device", err)) return false;
                 if (!alloc(x, hx.size() * sizeof(float), "x split", err) ||
                     !ck(cudaMemcpy(x.p, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "split write", err))
@@ -221,16 +320,14 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                     err = "step35 forward: cannot make a stream";
                     return false;
                 }
-                cudaFree(d_pos.p);
-                d_pos.p = nullptr;
+                free_dev(d_pos.p);
                 if (!alloc(d_pos, (size_t) T * 3 * sizeof(int32_t), "pos", err) ||
                     !ck(cudaMemcpy(d_pos.p, pos.data(), pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "pos", err))
                     return false;
             }
             if (kv && scratch_dev != dev) {
                 if (scratch.p) {
-                    cudaFree(scratch.p);
-                    scratch.p = nullptr;
+                    free_dev(scratch.p);
                 }
                 if (!alloc(scratch,
                            basalt::kernels::gqa_decode_scratch_floats(scratch_cells, T, max_nh, HD) * sizeof(float),
@@ -238,6 +335,14 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                     return false;
                 scratch_dev = dev;
             }
+            // Layer-local buffers are used only by this device's compute stream. Reuse them in stream order,
+            // keeping the hidden rows, positions and attention scratch allocated above the checkpoint.
+            struct LayerScratch {
+                ForwardWorkspace& workspace;
+                int device;
+                size_t mark;
+                ~LayerScratch() { workspace.rewind(device, mark); }
+            } layer_scratch{scratch_workspace, dev, scratch_workspace.mark(dev)};
             const int nh = p.geo.n_head[(size_t) l];
             const int nkv = p.geo.n_head_kv[(size_t) l];
             const int qdim = nh * HD, kvdim = nkv * HD;
@@ -272,6 +377,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             uint16_t* kc_ptr = kv ? (uint16_t*) kv->k[(size_t) l] : (uint16_t*) kc.p;
             uint16_t* vc_ptr = kv ? (uint16_t*) kv->v[(size_t) l] : (uint16_t*) vc.p;
 
+            prof.begin(0, st);
             basalt::kernels::rms_norm_rows((const float*) x.p, (const float*) attn_norm->ptr, (float*) xn.p, T, D,
                                            p.geo.rms_eps, st);
             basalt::kernels::native_quantize_q8_1((const float*) xn.p, xq.p, D, T, st);
@@ -330,11 +436,14 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 }
                 basalt::kernels::native_mmvq(wdown->type, wdown->ptr, hq.p, (float*) fout.p, DENSE_FF, D, T, st);
                 basalt::kernels::add_inplace((float*) x.p, (const float*) fout.p, (int64_t) T * D, st);
+                prof.end(0, st);
                 continue;
             }
 
             // MoE: the residual into the FFN, the router, the shared expert and the routed experts
             const auto prof_moe0 = ProfClock::now();
+            prof.end(0, st);
+            prof.begin(1, st);
             std::vector<float> ffn_inp;
             if (prefix) {
                 ffn_inp.resize((size_t) T * D);
@@ -448,6 +557,8 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             }
             if (prof.on) prof.pre += prof_ms(prof_moe0, ProfClock::now()) - prof_tier_ms;
 
+            prof.end(1, st);
+            prof.begin(2, st);
             if (!ck(cudaMemsetAsync(moe_dev.p, 0, (size_t) T * D * sizeof(float), st), "moe zero", err))
                 return false;
             const size_t xq_col = basalt::kernels::native_q8_1_bytes(D, 1);
@@ -489,6 +600,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                     }
                 }
             }
+            prof.end(2, st);
             if (tier_l) tier_l->end_layer();
             if (prefix) {
                 std::vector<float> moe((size_t) T * D);
@@ -508,6 +620,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 prefix->moe = std::move(moe);
                 prefix->shared = std::move(shared);
                 prefix->lout = lout;
+                prof.finish(streams, cudaSuccess);
                 return true;   // the prefix stops after layer 3
             }
             const auto prof_lout0 = ProfClock::now();
@@ -519,13 +632,19 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             }
         }
 
+        if (!logits && !sample) {
+            // Complete the KV writes before the next forward can reuse this workspace.
+            const cudaError_t status = cudaStreamSynchronize(st);
+            prof.finish(streams, status);
+            return ck(status, "KV-only forward sync", err);
+        }
+
         // the head and the embedding live on the main card
         if (cur != 0) {
             std::vector<float> hx((size_t) T * D);
             if (!ck(cudaMemcpy(hx.data(), x.p, hx.size() * sizeof(float), cudaMemcpyDeviceToHost), "head read", err))
                 return false;
-            cudaFree(x.p);
-            x.p = nullptr;
+            free_dev(x.p);
             if (!ck(cudaSetDevice(0), "head device", err)) return false;
             if (!alloc(x, hx.size() * sizeof(float), "x head", err) ||
                 !ck(cudaMemcpy(x.p, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "head write", err))
@@ -540,20 +659,38 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
         const DevTensor* on = need("output_norm.weight");
         const DevTensor* oh = need("output.weight");
         if (!on || !oh) return false;
+        prof.begin(3, st);
         Dev xn, xq, logits_d;
         if (!alloc(xn, (size_t) T * D * sizeof(float), "xn", err) ||
             !alloc(xq, basalt::kernels::native_q8_1_bytes(D, T), "xq", err) ||
-            !alloc(logits_d, (size_t) T * p.geo.n_vocab * sizeof(float), "logits", err))
+            (!sample && !alloc(logits_d, (size_t) T * p.geo.n_vocab * sizeof(float), "logits", err)))
             return false;
         basalt::kernels::rms_norm_rows((const float*) x.p, (const float*) on->ptr, (float*) xn.p, T, D, p.geo.rms_eps, st);
         basalt::kernels::native_quantize_q8_1((const float*) xn.p, xq.p, D, T, st);
-        basalt::kernels::native_mmvq(oh->type, oh->ptr, xq.p, (float*) logits_d.p, D, (int) p.geo.n_vocab, T, st);
+        auto* head_rows = sample ? sample->logits : static_cast<float*>(logits_d.p);
+        basalt::kernels::native_mmvq(oh->type, oh->ptr, xq.p, head_rows, D, (int) p.geo.n_vocab, T, st);
+        prof.end(3, st);
+        if (sample) {
+            basalt::kernels::sample_tokens(head_rows, 1, (int) p.geo.n_vocab, sample->history, sample->history_len,
+                                           sample->params, sample->pick, st);
+            if (!ck(cudaMemcpyAsync(sample->host_pick, sample->pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st),
+                    "sampler readback", err))
+                return false;
+            const cudaError_t status = cudaStreamSynchronize(st);
+            prof.finish(streams, status);
+            return ck(status, "sampler sync", err);
+        }
         logits->resize((size_t) T * p.geo.n_vocab);
         if (!ck(cudaMemcpyAsync(logits->data(), logits_d.p, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, st),
-                "logits", err) ||
-            !ck(cudaStreamSynchronize(st), "logits sync", err))
+                "logits", err)) {
+            prof.finish(streams, cudaGetLastError());
             return false;
-        prof.done = true;
+        }
+        if (!ck(cudaStreamSynchronize(st), "logits sync", err)) {
+            prof.finish(streams, cudaGetLastError());
+            return false;
+        }
+        prof.finish(streams, cudaSuccess);
         return true;
     } catch (const std::exception& e) {
         err = std::string("step35 forward: ") + e.what();
@@ -563,6 +700,67 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
 
 }  // namespace
 
+struct ForwardWorkspace::Arena {
+    static constexpr size_t kBytes = 320 * 1024 * 1024;
+    int device = -1;
+    void* base = nullptr;
+    size_t used = 0;
+    ~Arena() {
+        if (!base) return;
+        core::OnDevice here(device);
+        cudaFree(base);
+    }
+};
+
+ForwardWorkspace::ForwardWorkspace() = default;
+ForwardWorkspace::~ForwardWorkspace() = default;
+
+void ForwardWorkspace::reset() {
+    for (auto& [device, arena] : arenas_) {
+        (void) device;
+        arena->used = 0;
+    }
+}
+
+size_t ForwardWorkspace::mark(int device) const {
+    const auto it = arenas_.find(device);
+    return it == arenas_.end() ? 0 : it->second->used;
+}
+
+void ForwardWorkspace::rewind(int device, size_t mark) {
+    const auto it = arenas_.find(device);
+    if (it != arenas_.end()) it->second->used = mark;
+}
+
+bool ForwardWorkspace::allocate(size_t bytes, void** out, std::string& err) {
+    *out = nullptr;
+    if (!bytes) return true;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        err = "step35 workspace: cannot identify device";
+        return false;
+    }
+    auto& slot = arenas_[device];
+    if (!slot) slot = std::make_unique<Arena>();
+    if (!slot->base) {
+        slot->device = device;
+        const cudaError_t status = cudaMalloc(&slot->base, Arena::kBytes);
+        if (status != cudaSuccess) {
+            err = std::string("step35 workspace: ") + cudaGetErrorString(status);
+            return false;
+        }
+    }
+    const size_t offset = (slot->used + 255) & ~size_t(255);
+    if (bytes > Arena::kBytes - offset) {
+        err = "step35 workspace: forward scratch exhausted (need " + std::to_string(offset + bytes) +
+               " bytes, limit " + std::to_string(Arena::kBytes) + ")";
+        return false;
+    }
+    *out = static_cast<uint8_t*>(slot->base) + offset;
+    slot->used = offset + bytes;
+    return true;
+}
+
 bool forward_prefix(const Pack& p, const std::map<std::string, DevTensor>& dense, const int32_t* tokens, int T,
                     const uint8_t* layer3_experts, PrefixOutput& out, std::string& err) {
     if (!layer3_experts) {
@@ -571,13 +769,14 @@ bool forward_prefix(const Pack& p, const std::map<std::string, DevTensor>& dense
     }
     ExpertSource es;
     es.prefix_dev = layer3_experts;
-    return run_forward(p, dense, tokens, T, 4, es, &out, nullptr, nullptr, 0, nullptr, nullptr, nullptr, err);
+    return run_forward(p, dense, tokens, T, 4, es, &out, nullptr, nullptr, 0, nullptr, nullptr, nullptr, err, nullptr);
 }
 
 bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, const int32_t* tokens, int T,
                   const uint8_t* experts_host, std::vector<float>& logits, std::string& err, Step35ExpertTier* tier,
                   const std::vector<int>* layer_devices,
-                  const std::vector<Step35ExpertTier*>* layer_tiers) {
+                  const std::vector<Step35ExpertTier*>* layer_tiers,
+                  ForwardWorkspace* workspace) {
     if (!experts_host && !tier && !layer_tiers) {
         err = "step35 full: no experts";
         return false;
@@ -585,7 +784,7 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
     ExpertSource es;
     es.host = experts_host;
     return run_forward(p, dense, tokens, T, p.geo.n_layers, es, nullptr, &logits, nullptr, 0, tier, layer_devices,
-                       layer_tiers, err);
+                       layer_tiers, err, workspace);
 }
 
 bool kv_alloc(const Pack& p, int max_context, KvCache& kv, std::string& err,
@@ -634,7 +833,13 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   const uint8_t* experts_host, const int32_t* tokens, int T, int64_t pos0,
                   std::vector<float>& logits, std::string& err, Step35ExpertTier* tier,
                   const std::vector<int>* layer_devices,
-                  const std::vector<Step35ExpertTier*>* layer_tiers) {
+                  const std::vector<Step35ExpertTier*>* layer_tiers,
+                  ForwardWorkspace* workspace, bool want_logits, const DeviceSample* sample) {
+    if (!want_logits || sample) logits.clear();
+    if (sample && T != 1) {
+        err = "step35 step: device sampling requires one row";
+        return false;
+    }
     if (!experts_host && !tier && !layer_tiers) {
         err = "step35 step: no experts";
         return false;
@@ -644,10 +849,11 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
     if (kv.window > 0 && pos0 < kv.window && pos0 + T > kv.window) {
         const int first = (int) (kv.window - pos0);
         std::vector<float> a, b;
-        if (!forward_step(p, dense, kv, experts_host, tokens, first, pos0, a, err, tier, layer_devices, layer_tiers))
+        if (!forward_step(p, dense, kv, experts_host, tokens, first, pos0, a, err, tier, layer_devices, layer_tiers,
+                          workspace, want_logits))
             return false;
         if (!forward_step(p, dense, kv, experts_host, tokens + first, T - first, pos0 + first, b, err, tier,
-                          layer_devices, layer_tiers))
+                          layer_devices, layer_tiers, workspace, want_logits))
             return false;
         logits = std::move(a);
         logits.insert(logits.end(), b.begin(), b.end());
@@ -655,8 +861,8 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
     }
     ExpertSource es;
     es.host = experts_host;
-    return run_forward(p, dense, tokens, T, p.geo.n_layers, es, nullptr, &logits, &kv, pos0, tier, layer_devices,
-                       layer_tiers, err);
+    return run_forward(p, dense, tokens, T, p.geo.n_layers, es, nullptr, want_logits && !sample ? &logits : nullptr, &kv,
+                       pos0, tier, layer_devices, layer_tiers, err, workspace, sample);
 }
 
 }  // namespace basalt::models::step35

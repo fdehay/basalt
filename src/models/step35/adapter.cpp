@@ -59,6 +59,10 @@ public:
             o.kv = args.next("--kv");
             return true;
         }
+        if (a == "--diag-step35-profile") {
+            core::diagnostics().profile = true;
+            return true;
+        }
         if (a == "--draft-log") {   // basalt-bench records windows even when this model has no drafter
             core::diagnostics().draft_log = args.next("--draft-log");
             return true;

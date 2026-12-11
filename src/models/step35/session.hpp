@@ -35,18 +35,22 @@ private:
     bool ensure_kv(std::string& err);
     bool ensure_experts(std::string& err);
     bool ensure_tier(std::string& err);
-    model::Result run_tokens(const int32_t* tokens, int n, int64_t pos);
+    model::Result run_tokens(const int32_t* tokens, int n, int64_t pos, bool want_logits = true,
+                             const DeviceSample* sample = nullptr);
+    model::Result prepare_sampler(const model::DecodeRequest& r, int& hist_n);
 
     StepModel& model_;
     std::string path_;
     int max_context_ = 0;
     std::vector<int> layer_devices_;
     KvCache kv_;
+    ForwardWorkspace workspace_;
     int64_t kv_bytes_ = 0;
     int64_t pos_ = 0;
     std::vector<float> logits_;      ///< the last step's rows, [logits_rows_][n_vocab]
     int logits_rows_ = 0;
     std::vector<float> bias_;        ///< the request's logit bias, empty when none
+    bool logits_on_device_ = false;
     bool bias_on_ = false;
     void* d_logits_ = nullptr;       ///< the last row on the device, for the sampler
     int32_t* d_pick_ = nullptr;

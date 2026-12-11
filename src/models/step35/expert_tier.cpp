@@ -92,12 +92,19 @@ bool Step35ExpertTier::begin_layer(int layer, const int32_t* ids, int k, const u
         err = "step35 tier: no layout for layer " + std::to_string(layer);
         return false;
     }
+    // Protect every resident expert needed by this layer before admitting any misses.
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         if (e < 0 || e >= pack_.geo.n_expert) {
             err = "step35 tier: expert id out of range";
             return false;
         }
+        const size_t key = (size_t) layer * (size_t) pack_.geo.n_expert + (size_t) e;
+        const int slot = index_[key];
+        if (slot >= 0) slots_[(size_t) slot].pinned = true;
+    }
+    for (int i = 0; i < k; ++i) {
+        const int e = ids[i];
         const size_t key = (size_t) layer * (size_t) pack_.geo.n_expert + (size_t) e;
         int slot = index_[key];
         if (slot >= 0) {

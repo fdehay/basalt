@@ -1,12 +1,16 @@
 // src/models/step35/session.cpp - the Step-3.7-Flash session: KV caches and the forward, one window at a time.
 #include "models/step35/session.hpp"
 
+#include "basalt/core/diag.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/log.hpp"
 #include "models/step35/model.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace basalt::models::step35 {
@@ -62,26 +66,45 @@ model::Result StepSession::prepare() {
     return {};
 }
 
-model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos) {
+model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos, bool want_logits, const DeviceSample* sample) {
     if (n < 1 || n > kStep) return {model::Status::Error, "step35: a step takes 1..8 tokens"};
     if (pos < 0 || pos + n > max_context_) return {model::Status::Refused, "step35: the context is full"};
-    std::string err;
-    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_tier(err))
-        return {model::Status::Error, "step35: " + err};
-    std::vector<Step35ExpertTier*> tiers((size_t) model_.pack().geo.n_layers, nullptr);
-    for (int l = 0; l < model_.pack().geo.n_layers; ++l)
-        if (model_.pack().geo.is_moe(l)) tiers[(size_t) l] = model_.tier_for_device(layer_devices_[(size_t) l]);
-    std::vector<float> logits;
-    if (!forward_step(model_.pack(), model_.dense(), kv_, model_.experts().data(), tokens, n, pos, logits, err,
-                      model_.tier(), &layer_devices_, &tiers))
-        return {model::Status::Error, "step35: " + err};
-    logits_ = std::move(logits);
-    logits_rows_ = n;
-    pos_ = pos + n;
+    const auto started = std::chrono::steady_clock::now();
+    const auto elapsed_ms = [&] {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    };
+    {
+        std::string err;
+        if (!ensure_kv(err) || !ensure_experts(err) || !ensure_tier(err))
+            return {model::Status::Error, "step35: " + err};
+        if (basalt::core::diagnostics().profile)
+            basalt::log::info("basalt step35", "after ensure experts/kv/tier T=%d wall_ms=%.3f", n, elapsed_ms());
+        std::vector<float> logits;
+        {
+            std::vector<Step35ExpertTier*> tiers((size_t) model_.pack().geo.n_layers, nullptr);
+            for (int l = 0; l < model_.pack().geo.n_layers; ++l)
+                if (model_.pack().geo.is_moe(l)) tiers[(size_t) l] = model_.tier_for_device(layer_devices_[(size_t) l]);
+            if (!forward_step(model_.pack(), model_.dense(), kv_, model_.experts().data(), tokens, n, pos, logits, err,
+                              model_.tier(), &layer_devices_, &tiers, &workspace_, want_logits, sample))
+                return {model::Status::Error, "step35: " + err};
+        }
+        logits_ = std::move(logits);
+        logits_rows_ = want_logits ? n : 0;
+        logits_on_device_ = sample != nullptr;
+        pos_ = pos + n;
+        if (basalt::core::diagnostics().profile)
+            basalt::log::info("basalt step35", "forward T=%d pos=%lld wall_ms=%.3f", n, (long long) pos, elapsed_ms());
+    }
+    if (basalt::core::diagnostics().profile)
+        basalt::log::info("basalt step35", "run_tokens after destructors T=%d wall_ms=%.3f", n, elapsed_ms());
     return {};
 }
 
 model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
+    const auto prefill_started = std::chrono::steady_clock::now();
+    const auto prefill_ms = [&] {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prefill_started).count();
+    };
     if (r.n_tokens < 0) return {model::Status::Error, "step35: negative prefill length"};
     if (r.n_tokens == 0) return {};
     // A new conversation starts at position 0 in the same session: the KV cells are overwritten as it reads, so only the
@@ -94,12 +117,40 @@ model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
     int done = 0;
     while (done < r.n_tokens) {
         const int n = std::min(kStep, r.n_tokens - done);
-        model::Result res = run_tokens(r.tokens + done, n, r.pos + done);
-        if (!res.ok()) return res;
+        {
+            model::Result res = run_tokens(r.tokens + done, n, r.pos + done, done + n == r.n_tokens);
+            if (!res.ok()) return res;
+        }
         done += n;
+        if (basalt::core::diagnostics().profile)
+            basalt::log::info("basalt step35", "prefill after run_tokens T=%d wall_ms=%.3f", n, prefill_ms());
         if (r.progress) r.progress(done);
         if (r.stop && r.stop()) return {model::Status::Error, "step35: prefill stopped"};
+        if (basalt::core::diagnostics().profile)
+            basalt::log::info("basalt step35", "prefill after callbacks T=%d wall_ms=%.3f", n, prefill_ms());
     }
+    return {};
+}
+
+model::Result StepSession::prepare_sampler(const model::DecodeRequest& r, int& hist_n) {
+    const int64_t vocab = model_.pack().geo.n_vocab;
+    if ((!d_logits_ && cudaMalloc(&d_logits_, (size_t) vocab * sizeof(float)) != cudaSuccess) ||
+        (!d_pick_ && cudaMalloc(&d_pick_, sizeof(int32_t)) != cudaSuccess))
+        return {model::Status::Error, "step35: sampler memory"};
+    hist_n = 0;
+    if (r.sampling->penalty_last_n <= 0 || !r.history || r.history_len <= 0) return {};
+    hist_n = std::min(r.sampling->penalty_last_n, r.history_len);
+    if (hist_n > hist_cap_) {
+        if (d_hist_) cudaFree(d_hist_);
+        d_hist_ = nullptr;
+        hist_cap_ = 0;
+        if (cudaMalloc(&d_hist_, (size_t) hist_n * sizeof(int32_t)) != cudaSuccess)
+            return {model::Status::Error, "step35: sampler history"};
+        hist_cap_ = hist_n;
+    }
+    if (cudaMemcpy(d_hist_, r.history + (r.history_len - hist_n), (size_t) hist_n * sizeof(int32_t),
+                   cudaMemcpyHostToDevice) != cudaSuccess)
+        return {model::Status::Error, "step35: sampler history upload"};
     return {};
 }
 
@@ -110,6 +161,16 @@ model::Result StepSession::decode_window(const model::DecodeRequest& r) {
         logits_rows_ = 0;
     }
     if (r.pos != pos_) return {model::Status::Error, "step35: decode out of order"};
+    const bool greedy = !r.sampling || r.sampling->greedy || r.sampling->temperature <= 0.0f;
+    if (r.n_tokens == 1 && r.next_token && !greedy && !bias_on_ && !r.logits && !r.row_tokens) {
+        core::OnDevice head(0);
+        int hist_n = 0;
+        auto res = prepare_sampler(r, hist_n);
+        if (!res.ok()) return res;
+        const DeviceSample sample{static_cast<float*>(d_logits_), d_pick_, r.next_token, *r.sampling,
+                                  hist_n ? d_hist_ : nullptr, hist_n};
+        return run_tokens(r.tokens, r.n_tokens, r.pos, true, &sample);
+    }
     model::Result res = run_tokens(r.tokens, r.n_tokens, r.pos);
     if (!res.ok()) return res;
     const int64_t vocab = model_.pack().geo.n_vocab;
@@ -119,7 +180,6 @@ model::Result StepSession::decode_window(const model::DecodeRequest& r) {
     }
     if (r.next_token) {
         const float* last = logits_.data() + (size_t) (r.n_tokens - 1) * vocab;
-        const bool greedy = !r.sampling || r.sampling->greedy || r.sampling->temperature <= 0.0f;
         if (greedy) {
             if (!bias_on_) {
                 *r.next_token = (int32_t) (std::max_element(last, last + vocab) - last);
@@ -129,8 +189,9 @@ model::Result StepSession::decode_window(const model::DecodeRequest& r) {
                 *r.next_token = best;
             }
         } else {
-            if (!d_logits_ && cudaMalloc(&d_logits_, (size_t) vocab * sizeof(float)) != cudaSuccess) return {model::Status::Error, "step35: sampler memory"};
-            if (!d_pick_ && cudaMalloc(&d_pick_, sizeof(int32_t)) != cudaSuccess) return {model::Status::Error, "step35: sampler memory"};
+            int hist_n = 0;
+            auto prep = prepare_sampler(r, hist_n);
+            if (!prep.ok()) return prep;
             if (!bias_on_) {
                 if (cudaMemcpy(d_logits_, last, (size_t) vocab * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
                     return {model::Status::Error, "step35: sampler upload"};
@@ -140,25 +201,8 @@ model::Result StepSession::decode_window(const model::DecodeRequest& r) {
                 if (cudaMemcpy(d_logits_, biased.data(), (size_t) vocab * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
                     return {model::Status::Error, "step35: sampler upload"};
             }
-            basalt::kernels::SamplerParams sp = *r.sampling;
-            const int32_t* hist = nullptr;
-            int hist_n = 0;
-            if (sp.penalty_last_n > 0 && r.history && r.history_len > 0) {
-                hist_n = std::min(sp.penalty_last_n, r.history_len);
-                if (hist_n > hist_cap_) {
-                    if (d_hist_) cudaFree(d_hist_);
-                    d_hist_ = nullptr;
-                    hist_cap_ = 0;
-                    if (cudaMalloc(&d_hist_, (size_t) hist_n * sizeof(int32_t)) != cudaSuccess)
-                        return {model::Status::Error, "step35: sampler history"};
-                    hist_cap_ = hist_n;
-                }
-                if (cudaMemcpy(d_hist_, r.history + (r.history_len - hist_n), (size_t) hist_n * sizeof(int32_t),
-                               cudaMemcpyHostToDevice) != cudaSuccess)
-                    return {model::Status::Error, "step35: sampler history upload"};
-                hist = d_hist_;
-            }
-            basalt::kernels::sample_tokens((const float*) d_logits_, 1, (int) vocab, hist, hist_n, sp, d_pick_, nullptr);
+            basalt::kernels::sample_tokens(static_cast<const float*>(d_logits_), 1, (int) vocab,
+                                           hist_n ? d_hist_ : nullptr, hist_n, *r.sampling, d_pick_, nullptr);
             if (cudaMemcpy(r.next_token, d_pick_, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess)
                 return {model::Status::Error, "step35: sampler readback"};
         }
@@ -192,6 +236,13 @@ model::Result StepSession::set_logit_bias(const float* bias) {
 
 model::Result StepSession::copy_logits(int row, float* out) {
     if (row < 0 || row >= logits_rows_) return {model::Status::Error, "step35: logits row out of range"};
+    if (logits_on_device_) {
+        core::OnDevice head(0);
+        const size_t bytes = (size_t) model_.pack().geo.n_vocab * sizeof(float);
+        if (cudaMemcpy(out, d_logits_, bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return {model::Status::Error, "step35: logits readback"};
+        return {};
+    }
     const int64_t vocab = model_.pack().geo.n_vocab;
     std::memcpy(out, logits_.data() + (size_t) row * vocab, (size_t) vocab * sizeof(float));
     return {};
