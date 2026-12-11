@@ -30,6 +30,49 @@ Extra copy streams buy nothing; the copy path is already at the gen3 link rate.
 
 ---
 
+## 2026-12-11 — Wide prefill steps: **2.36x on pp512** (branch `step35-chunk`, opt-in)
+
+**Changed:** a forward was capped at 8 rows, so a 512-token prefill ran the 42 layers 64 times and re-fetched the
+experts that fell out of the cache each time. `kStep35MaxStep = 512` lifts the cap; `BASALT_STEP35_CHUNK` selects it
+(**default 8, so the existing path is unchanged**). `native_mmvq` takes 1..8 columns, so the row batch runs in
+8-column slices; the head produces only the last row when T > 8; the tier's slot check counts *distinct* experts; the
+SWA ring is `window + max_step`; a wide step's 1.5 GiB scratch is reserved before the tier sizes itself.
+
+Baseline `375e909db`, split, `--gpu-share 2,1`, default tier, context 8192:
+
+| test | baseline | chunk 8 | chunk 512 |
+|---|---:|---:|---:|
+| pp512 | 18.03 tok/s | — | **42.47 tok/s (2.36x)** |
+| conv decode | 16.36 tok/s | 16.49 (1.01x) | 14.41 (0.88x) |
+| tier slots | 1652 / 1912 | 1652 / 1912 | 1447 / 1707 |
+
+The decode cost at chunk 512 is the tier, not the chunk: the 1.5 GiB arena is reserved before the tier sizes itself,
+costing 205 slots on GPU0. Decode is T=1 and gains nothing from a wide step, so the useful configuration is a wide
+prefill with an 8-row decode — the chunk is currently one session-wide constant, so that needs a per-phase knob.
+
+**Validation:** tier parity bitwise, split parity bitwise (prefill and decode, both through `forward_step` and the
+session), session prefill against the fork reference identical to baseline (`max abs 8.9752e-01`,
+`rel RMS 5.8377e-02`), and a 512-token prompt generating the same 8 tokens at chunk 8 and chunk 512.
+
+### What went wrong, because it is the useful part
+
+1. **A wrong pointer in the head.** The baseline quantizes the RMS-normalized row (`xn`); the first version quantized
+   the raw row (`x_head`). One pointer, garbage logits at *any* row count. The 42 tok/s measured with it was real as a
+   timing but the output was wrong.
+2. **Two bitwise gates could not see it.** Tier parity compares host-source vs tier, split parity compares one card vs
+   two — each compares two paths that share the same head, so a head bug is invisible to both. Only the comparison
+   against the fork's reference logits caught it. **"Tier + split parity pass" is not sufficient.**
+3. **A token comparison proved nothing.** The CLI run at chunk 8 and chunk 512 produced identical tokens — because
+   both had the same bug. It showed chunk-invariance, not correctness.
+4. **A retracted result.** With the bug, decode measured 21-22 tok/s. Garbage logits produced a degenerate,
+   repetitive sequence, which re-selected the same experts and hit the cache far more often. On a correct build decode
+   is 0.88x, not 1.3x. The "a larger SWA ring speeds decode" claim was an artifact of that.
+5. **I destroyed the working tree while bisecting.** `git checkout 375e909db -- <files>` overwrote uncommitted changes
+   on the branch; there was no stash and no commit. The work was reapplied from the diff. Bisect from a commit, or
+   stash first.
+
+---
+
 ## 2026-12-11 — Profile attribution: a forward is ~88% PCIe transfer
 
 **Changed:** nothing. Measured with `bin/basalt --diag-step35-profile` on a 35-token prompt, split,
