@@ -30,7 +30,19 @@ Extra copy streams buy nothing; the copy path is already at the gen3 link rate.
 
 ---
 
-## 2026-12-11 — Grouping pairs by expert: **unresolved, branch `step35-grouped`**
+## 2026-12-11 — NUMA placement of the 84 GiB expert buffer: **closed, interleave is best**
+
+`ensure_experts` allocates the expert section as a plain `std::vector`, first-touched by the loading thread, with
+no NUMA awareness, on a box where GPU0 is on node 0 and GPU1 on node 1 across SYS. `BENCH_STATE.md` measured
+`numactl --interleave=all` at +1.9% on DeepSeek over localalloc.
+
+**Closed by the user's own experiments: interleave remains the best policy.** Do not retry per-worker binding,
+per-device placement or hugetlb reservations for this. (The DeepSeek numbers in `BENCH_STATE.md` already said
+per-worker `MPOL_BIND` adds nothing over interleave, and that node 1's THP coverage is fragmentation, not policy.)
+
+---
+
+## 2026-12-11 — Grouping pairs by expert: **abandoned, branch `step35-grouped`**
 
 **Tried:** group a layer's (token, expert) pairs by expert and run each expert's product for up to 8 tokens per
 `native_mmvq` launch instead of one, with a new `gather_rows` kernel compacting the scattered activation rows
@@ -54,6 +66,19 @@ now that copies are no longer 88% of a forward.
 
 `gather_rows` itself is sound: it has a parity test in `elementwise_parity.cpp` (8 of 37 rows, including a repeat and
 the first/last source row) and passes bitwise.
+
+**What the last experiments established.** With single-column calls the grouped path is correct on the fork-gate
+prompt (`T 11111`, the fork's top-1, same as the validated parent). With `n > 1` slices it returns `T 0` while the
+expert loop still runs in full (`experts=336` per T=1 decode step) and a host-side check shows the gathered rows are
+byte-exact against the source rows (0 mismatches). So the fault is in the `n > 1` path and is neither the gather's
+output nor a skipped loop; it was not isolated before the effort was stopped.
+
+**Why it was dropped.** The idea needs two kernels (the gather plus a `kk`-order combine), a bitwise-order redesign,
+and still has an open defect — for roughly 20% at chunk 512, against a validated 2.38x already banked on
+`step35-chunk`. The experiment is preserved, uncommitted, as patches:
+`/tmp/opencode/grouped-wip.patch` (the `n <= 8` version) and `/tmp/opencode/grouped-exp2-with-debug.patch`
+(the last variant with the temporary host-side gather check). The branch `step35-grouped` carries only its journal
+commit.
 
 ---
 
