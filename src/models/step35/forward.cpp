@@ -337,7 +337,9 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
         for (int l = 0; l < n_layers; ++l) max_nh = std::max(max_nh, p.geo.n_head[(size_t) l]);
         Dev scratch;
         int scratch_dev = -1;
-        const int64_t scratch_cells = kv ? kv->cap + T : 0;
+        // Attention runs in row groups of at most kStep35MmvqCols, so its scratch is sized for a group, not the step.
+        const int attn_rows = std::min(T, kStep35MmvqCols);
+        const int64_t scratch_cells = kv ? kv->cap + attn_rows : 0;
 
         for (int l = 0; l < n_layers; ++l) {
             const int dev = dev_of(l);
@@ -367,7 +369,8 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                     free_dev(scratch.p);
                 }
                 if (!alloc(scratch,
-                           basalt::kernels::gqa_decode_scratch_floats(scratch_cells, T, max_nh, HD) * sizeof(float),
+                           basalt::kernels::gqa_decode_scratch_floats(scratch_cells, attn_rows, max_nh, HD) *
+                               sizeof(float),
                            "scratch", err))
                     return false;
                 scratch_dev = dev;
@@ -426,19 +429,30 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             basalt::kernels::RopeSpec rope;
             rope.rot = swa ? 128 : 64;
             rope.theta = swa ? p.geo.rope_base_swa : p.geo.rope_base_full;
-            basalt::kernels::attn_qk_prepare((const float*) q.p, (const float*) k.p, (const float*) v.p,
-                                             (const float*) qn->ptr, (const float*) kn->ptr, p.geo.rms_eps, rope,
-                                             (const int32_t*) d_pos.p, T, nh, nkv, (float*) qo.p, kc_ptr, vc_ptr, pos0,
-                                             st, HD, false, kv && swa ? kv->cap : 0);
-            if (kv && swa && pos0 + T > kv->window) {
-                // the ring wraps (or the window's low bound cuts the cache): the window kernel reads it
-                basalt::kernels::gqa_window_attn((const float*) qo.p, kc_ptr, vc_ptr, nh, nkv, HD, pos0, T, pos0 + T,
-                                                 kv->window, kv->cap, (float*) scratch.p, scratch_cells,
-                                                 (float*) attn.p, st, false, {}, 0, true);
-            } else {
-                // the whole visible range is contiguous from cell 0 (a full layer, or a SWA layer before its first wrap)
-                basalt::kernels::gqa_prompt_attn((const float*) qo.p, kc_ptr, vc_ptr, nh, nkv, pos0, T,
-                                                 (float*) attn.p, st, {}, nullptr, 0, {}, HD);
+            // Attention runs in row groups of at most kStep35MmvqCols. Its scratch scales with the rows, and a group's
+            // own K/V writes never overwrite cells that group's attention reads, so a wide step needs neither a bigger
+            // ring nor a bigger arena. Each row's attention is computed exactly as it was one step at a time.
+            for (int r0 = 0; r0 < T; r0 += kStep35MmvqCols) {
+                const int n = std::min(kStep35MmvqCols, T - r0);
+                const int64_t gpos = pos0 + r0;
+                float* qo_g = (float*) qo.p + (size_t) r0 * (size_t) qdim;
+                float* attn_g = (float*) attn.p + (size_t) r0 * (size_t) qdim;
+                basalt::kernels::attn_qk_prepare((const float*) q.p + (size_t) r0 * (size_t) qdim,
+                                                 (const float*) k.p + (size_t) r0 * (size_t) kvdim,
+                                                 (const float*) v.p + (size_t) r0 * (size_t) kvdim,
+                                                 (const float*) qn->ptr, (const float*) kn->ptr, p.geo.rms_eps, rope,
+                                                 (const int32_t*) d_pos.p + (size_t) r0 * 3, n, nh, nkv, qo_g, kc_ptr,
+                                                 vc_ptr, gpos, st, HD, false, kv && swa ? kv->cap : 0);
+                if (kv && swa && gpos + n > kv->window) {
+                    // the ring wraps (or the window's low bound cuts the cache): the window kernel reads it
+                    basalt::kernels::gqa_window_attn(qo_g, kc_ptr, vc_ptr, nh, nkv, HD, gpos, n, gpos + n, kv->window,
+                                                     kv->cap, (float*) scratch.p, scratch_cells, attn_g, st, false, {},
+                                                     0, true);
+                } else {
+                    // the whole visible range is contiguous from cell 0 (a full layer, or a SWA layer before its wrap)
+                    basalt::kernels::gqa_prompt_attn(qo_g, kc_ptr, vc_ptr, nh, nkv, gpos, n, attn_g, st, {}, nullptr, 0,
+                                                     {}, HD);
+                }
             }
             kernels::head_gate_scale((float*) attn.p, (const float*) gate.p, T, nh, HD, st);
             quantize_rows((const float*) attn.p, xq2.p, qdim, T, st);

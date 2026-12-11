@@ -28,11 +28,11 @@ int chunk_rows() {
     return rows;
 }
 
-/// The scratch one card needs for a step of `rows`. The arena is reserved before the expert tier sizes itself from
-/// free VRAM, so a wider step costs the tier some slots rather than failing to allocate. A 512-row step measured
-/// 1.17 GiB in the dense layers alone (pp512 at 1 GiB failed with "need 1260789760 bytes").
+/// The scratch one card needs for a step of `rows`. Attention is grouped, so a wide step's scratch is its
+/// projections alone (about 110 MiB at 512 rows) and the arena stays the size it was at 8 rows.
 size_t arena_bytes_for(int rows) {
-    return rows <= 8 ? size_t(320) << 20 : size_t(1536) << 20;
+    (void) rows;
+    return size_t(320) << 20;
 }
 
 }  // namespace
@@ -57,7 +57,9 @@ bool StepSession::ensure_kv(std::string& err) {
         if (layer_devices_.size() != (size_t) model_.pack().geo.n_layers)
             layer_devices_.assign((size_t) model_.pack().geo.n_layers, 0);
     }
-    if (!kv_alloc(model_.pack(), max_context_, kv_, err, &layer_devices_, chunk_rows())) return false;
+    // Attention runs in row groups of at most kStep35MmvqCols, so the SWA ring only has to hold one group.
+    if (!kv_alloc(model_.pack(), max_context_, kv_, err, &layer_devices_, std::min(chunk_rows(), kStep35MmvqCols)))
+        return false;
     const Pack& p = model_.pack();
     int64_t bytes = 0;
     for (int l = 0; l < p.geo.n_layers; ++l) {
@@ -77,9 +79,8 @@ bool StepSession::ensure_tier(std::string& err) {
 }
 
 bool StepSession::ensure_scratch(std::string& err) {
-    // At the historical 8-row step the arena is small enough to be allocated lazily, as before, so the expert tier
-    // still sizes itself from all of free VRAM. Reserving it up front is only needed for a wide step, whose scratch
-    // (1.5 GiB) would not fit in what the tier leaves behind.
+    // The arena is small enough to be allocated lazily, as before, so the expert tier still sizes itself from all of
+    // free VRAM. Reserving it up front is only needed if a step's scratch would not fit in what the tier leaves.
     if (chunk_rows() <= 8) return true;
     const size_t bytes = arena_bytes_for(chunk_rows());
     std::vector<int> devices;
