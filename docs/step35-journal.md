@@ -30,29 +30,30 @@ Extra copy streams buy nothing; the copy path is already at the gen3 link rate.
 
 ---
 
-## 2026-12-11 — Wide prefill steps: **2.36x on pp512** (branch `step35-chunk`, opt-in)
+## 2026-12-11 — Wide prefill steps: **2.38x on pp512** (branch `step35-chunk`, opt-in)
 
 **Changed:** a forward was capped at 8 rows, so a 512-token prefill ran the 42 layers 64 times and re-fetched the
 experts that fell out of the cache each time. `kStep35MaxStep = 512` lifts the cap; `BASALT_STEP35_CHUNK` selects it
 (**default 8, so the existing path is unchanged**). `native_mmvq` takes 1..8 columns, so the row batch runs in
-8-column slices; the head produces only the last row when T > 8; the tier's slot check counts *distinct* experts; the
-SWA ring is `window + max_step`; a wide step's 1.5 GiB scratch is reserved before the tier sizes itself.
+8-column slices; the head produces only the last row when T > 8; the tier's slot check counts *distinct* experts;
+attention runs in row groups of at most 8, which keeps the scratch at one group's size and the SWA ring at
+`window + 8`.
 
 Baseline `375e909db`, split, `--gpu-share 2,1`, default tier, context 8192:
 
-| test | baseline | chunk 8 | chunk 512 |
+| test | baseline | chunk 8 (default) | chunk 512 |
 |---|---:|---:|---:|
-| pp512 | 18.03 tok/s | — | **42.47 tok/s (2.36x)** |
-| conv decode | 16.36 tok/s | 16.49 (1.01x) | 14.41 (0.88x) |
-| tier slots | 1652 / 1912 | 1652 / 1912 | 1447 / 1707 |
+| pp512 | 18.03 tok/s | 18.02 (1.00x) | **42.96 (2.38x)** |
+| conv decode | 16.36 tok/s | 16.40 (1.00x) | 16.04 (0.98x) |
+| tier slots (GPU0) | 1652 | 1652 | 1609 |
 
-The decode cost at chunk 512 is the tier, not the chunk: the 1.5 GiB arena is reserved before the tier sizes itself,
-costing 205 slots on GPU0. Decode is T=1 and gains nothing from a wide step, so the useful configuration is a wide
-prefill with an 8-row decode — the chunk is currently one session-wide constant, so that needs a per-phase knob.
+**Validation:** session prefill against the fork reference identical to baseline (`max abs 8.9752e-01`,
+`rel RMS 5.8377e-02`), tier parity bitwise, split parity bitwise (prefill and decode, both through `forward_step` and
+the session), and a 512-token prompt generating the same 8 tokens at chunk 8 and chunk 512.
 
-**Validation:** tier parity bitwise, split parity bitwise (prefill and decode, both through `forward_step` and the
-session), session prefill against the fork reference identical to baseline (`max abs 8.9752e-01`,
-`rel RMS 5.8377e-02`), and a 512-token prompt generating the same 8 tokens at chunk 8 and chunk 512.
+**The scratch was the cost, twice.** A first version needed a 1.5 GiB arena, almost all of it the window-attention
+scratch, which scales with the step's rows. Reserving that before the tier sized itself cost the tier 205 slots and
+decode 12% (0.88x). Grouping attention into 8-row groups brought the arena back to 320 MiB and decode to 0.98x.
 
 ### What went wrong, because it is the useful part
 
