@@ -30,6 +30,33 @@ Extra copy streams buy nothing; the copy path is already at the gen3 link rate.
 
 ---
 
+## 2026-12-11 — Grouping pairs by expert: **unresolved, branch `step35-grouped`**
+
+**Tried:** group a layer's (token, expert) pairs by expert and run each expert's product for up to 8 tokens per
+`native_mmvq` launch instead of one, with a new `gather_rows` kernel compacting the scattered activation rows
+(`native_mmvq` needs contiguous columns). Aim: ~20.5k launches per layer down to ~7k, worth roughly 20% at chunk 512
+now that copies are no longer 88% of a forward.
+
+**Status: not working, not committed.** What is established:
+
+1. **The design cannot be bitwise, by construction.** Grouping accumulates `add_scaled` in expert-major order, not
+   the original `kk` order. (I stated the opposite when proposing it; it was wrong.) Fixing that needs per-pair output
+   rows plus a combine kernel that sums in `kk` order — a second new kernel, not one.
+2. **`step35_moe_parity_test` cannot validate this.** It carries its own per-pair MoE implementation and never calls
+   `run_forward`, so its passing (layers 3 and 43, both matching the documented errors) says nothing about the
+   forward's expert loop.
+3. **The fork gate's `max abs 0.0000e+00 / rel RMS nan` means NaN, not agreement.** `diff_of` takes
+   `std::max(max_abs, |a-b|)`, and `std::max(0, NaN)` returns 0, so a NaN in the logits prints as zero error. The CLI's
+   `T 0` is argmax over NaN.
+4. **Tier and split parity passed anyway** — the third time these two gates were blind to a forward-shared defect.
+5. On a 12-token single-GPU prompt the grouped build and the validated parent produce the same tokens
+   (`T 201, T 128799`), so the NaN is specific to the fork-gate session path, not to every configuration.
+
+`gather_rows` itself is sound: it has a parity test in `elementwise_parity.cpp` (8 of 37 rows, including a repeat and
+the first/last source row) and passes bitwise.
+
+---
+
 ## 2026-12-11 — Wide prefill steps: **2.38x on pp512** (branch `step35-chunk`, opt-in)
 
 **Changed:** a forward was capped at 8 rows, so a 512-token prefill ran the 42 layers 64 times and re-fetched the
