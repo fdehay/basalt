@@ -30,6 +30,46 @@ Extra copy streams buy nothing; the copy path is already at the gen3 link rate.
 
 ---
 
+## 2026-12-11 — Profile attribution: a forward is ~88% PCIe transfer
+
+**Changed:** nothing. Measured with `bin/basalt --diag-step35-profile` on a 35-token prompt, split,
+`--gpu-share 2,1`. (Note: the per-region profile is gated on the `--diag-step35-profile` **flag**;
+`BASALT_STEP35_PROFILE=1` alone produces no profile lines, so `basalt-bench` runs do not carry them.)
+
+One T=8 forward, warm tier:
+
+```
+total_ms=781.960  moe_host_ms=729.173  non_moe_host_ms=52.787
+expert_gpu_ms=51.990  attn_dense_gpu_ms=0.549  moe_setup_gpu_ms=0.295
+pre_ms=691.259  tier_ms=3.001  accum_ms=6.633
+tier_misses=962  tier_GiB=6.679
+```
+
+The 6.679 GiB splits ~4.14 GiB over the x16 card and ~2.54 GiB over the x8 card; at the measured
+13.79 / 6.88 GB/s that is 0.300 + 0.369 = **669 ms against `pre_ms` = 691 ms**. The `pre` host time
+is the host blocked on the ids readback, which transitively waits for the previous layer's expert
+copies: `begin_layer` records an event on the compute stream that the copy stream waits for, and the
+compute stream waits on each expert's copy event, so a forward is a serialized convoy of PCIe traffic.
+
+**Consequences**
+
+- Host launch overhead is **not** the bottleneck here: `tier_ms` 3.0 ms and `accum_ms` 6.6 ms out of
+  782 ms. The earlier "one core at 100%, ~1M launches" reading is a symptom — the core is busy
+  because it is waiting on copies.
+- Grouping pairs by expert into `ncols <= 8` mmvq calls (bitwise-safe: the default exact mode makes
+  every column equal to a single-column call) is therefore **not worth doing** for this workload. It
+  attacks the 3-7 ms, not the 669 ms.
+- The only lever left is **bytes copied**, i.e. the chunk size. At T=8 a layer needs <=64 distinct
+  experts and misses ~21; at T=512 it needs all 288 once = 86 GiB per 512 tokens = 0.168 GiB/token,
+  against ~0.68-0.83 GiB/token today.
+
+**What caps the row count:** only `native_mmvq`'s `ncols` (1..8). `attn_qk_prepare`,
+`gqa_prompt_attn` and the quantize kernels take `rows` with no 8-row cap (the attention probe runs
+300 rows). So raising T means slicing the ~10 mmvq call sites into <=8-column groups, plus tier
+dedupe to <=288 distinct experts per layer and an SWA ring of `window + T`. **Not implemented.**
+
+---
+
 ## 2026-12-11 — Pinned router-id staging: **no effect, reverted**
 
 **Tried:** the ids readback (`forward.cpp`) copies device-to-host into a pageable `std::vector`,
