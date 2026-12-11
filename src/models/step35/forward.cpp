@@ -64,6 +64,43 @@ void free_dev(void*& p) {
     p = nullptr;   // persistent scratch is released with its owning workspace, not with a temporary buffer
 }
 
+// native_mmvq takes 1..8 activation columns, so a wider row batch runs in slices of kStep35MmvqCols columns. In the
+// default exact mode every column is bitwise equal to a single-column call, so a slice writes exactly the bits the
+// per-column calls wrote. With rows <= 8 the loop runs once and the call is the one it replaces.
+
+// The q8_1 scratch of a whole row batch. native_q8_1_bytes validates ncols <= 320, which a wide step exceeds, so
+// the size is taken per column: columns are contiguous, each one n_in / 32 blocks.
+size_t q8_1_bytes_rows(int n_in, int rows) {
+    return (size_t) rows * basalt::kernels::native_q8_1_bytes(n_in, 1);
+}
+
+void mmvq_rows(int type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int rows, void* stream) {
+    const size_t col = basalt::kernels::native_q8_1_bytes(n_in, 1);
+    for (int c = 0; c < rows; c += kStep35MmvqCols) {
+        const int n = std::min(kStep35MmvqCols, rows - c);
+        basalt::kernels::native_mmvq(type, w, (const uint8_t*) x_q8_1 + (size_t) c * col,
+                                     y + (size_t) c * (size_t) n_out, n_in, n_out, n, stream);
+    }
+}
+
+void quantize_rows(const float* x, void* x_q8_1, int n_in, int rows, void* stream) {
+    const size_t col = basalt::kernels::native_q8_1_bytes(n_in, 1);
+    for (int c = 0; c < rows; c += kStep35MmvqCols) {
+        const int n = std::min(kStep35MmvqCols, rows - c);
+        basalt::kernels::native_quantize_q8_1(x + (size_t) c * (size_t) n_in, (uint8_t*) x_q8_1 + (size_t) c * col,
+                                              n_in, n, stream);
+    }
+}
+
+void swiglu_quantize_rows(const float* gate, const float* up, void* h_q8_1, int n_in, int rows, void* stream) {
+    const size_t col = basalt::kernels::native_q8_1_bytes(n_in, 1);
+    for (int c = 0; c < rows; c += kStep35MmvqCols) {
+        const int n = std::min(kStep35MmvqCols, rows - c);
+        basalt::kernels::native_swiglu_quantize_q8_1(gate + (size_t) c * (size_t) n_in, up + (size_t) c * (size_t) n_in,
+                                                     (uint8_t*) h_q8_1 + (size_t) c * col, n_in, n, stream);
+    }
+}
+
 struct Streams {
     std::map<int, cudaStream_t> by_device;
     ~Streams() {
@@ -205,8 +242,8 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                  int n_layers, const ExpertSource& es, PrefixOutput* prefix, std::vector<float>* logits, KvCache* kv,
                  int64_t pos0, Step35ExpertTier* tier, const std::vector<int>* layer_devices,
                  const std::vector<Step35ExpertTier*>* layer_tiers, std::string& err, ForwardWorkspace* workspace, const DeviceSample* sample = nullptr) {
-    if (T <= 0 || T > 8) {
-        err = "step35 forward: T must be 1..8";
+    if (T <= 0 || T > kStep35MaxStep) {
+        err = "step35 forward: T must be 1.." + std::to_string(kStep35MaxStep);
         return false;
     }
     if (kv && (pos0 < 0 || pos0 + T > kv->max_context)) {
@@ -368,8 +405,8 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 !alloc(attn, (size_t) T * qdim * sizeof(float), "attn", err) ||
                 !alloc(gate, (size_t) T * nh * sizeof(float), "gate", err) ||
                 !alloc(attn_out, (size_t) T * D * sizeof(float), "attn_out", err) ||
-                !alloc(xq, basalt::kernels::native_q8_1_bytes(D, T), "xq", err) ||
-                !alloc(xq2, basalt::kernels::native_q8_1_bytes(qdim, T), "xq2", err))
+                !alloc(xq, q8_1_bytes_rows(D, T), "xq", err) ||
+                !alloc(xq2, q8_1_bytes_rows(qdim, T), "xq2", err))
                 return false;
             if (!kv && (!alloc(kc, (size_t) T * kvdim * sizeof(uint16_t), "kc", err) ||
                         !alloc(vc, (size_t) T * kvdim * sizeof(uint16_t), "vc", err)))
@@ -380,11 +417,11 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             prof.begin(0, st);
             basalt::kernels::rms_norm_rows((const float*) x.p, (const float*) attn_norm->ptr, (float*) xn.p, T, D,
                                            p.geo.rms_eps, st);
-            basalt::kernels::native_quantize_q8_1((const float*) xn.p, xq.p, D, T, st);
-            basalt::kernels::native_mmvq(wq->type, wq->ptr, xq.p, (float*) q.p, D, qdim, T, st);
-            basalt::kernels::native_mmvq(wk->type, wk->ptr, xq.p, (float*) k.p, D, kvdim, T, st);
-            basalt::kernels::native_mmvq(wv->type, wv->ptr, xq.p, (float*) v.p, D, kvdim, T, st);
-            basalt::kernels::native_mmvq(wg->type, wg->ptr, xq.p, (float*) gate.p, D, nh, T, st);
+            quantize_rows((const float*) xn.p, xq.p, D, T, st);
+            mmvq_rows(wq->type, wq->ptr, xq.p, (float*) q.p, D, qdim, T, st);
+            mmvq_rows(wk->type, wk->ptr, xq.p, (float*) k.p, D, kvdim, T, st);
+            mmvq_rows(wv->type, wv->ptr, xq.p, (float*) v.p, D, kvdim, T, st);
+            mmvq_rows(wg->type, wg->ptr, xq.p, (float*) gate.p, D, nh, T, st);
 
             basalt::kernels::RopeSpec rope;
             rope.rot = swa ? 128 : 64;
@@ -404,8 +441,8 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                                                  (float*) attn.p, st, {}, nullptr, 0, {}, HD);
             }
             kernels::head_gate_scale((float*) attn.p, (const float*) gate.p, T, nh, HD, st);
-            basalt::kernels::native_quantize_q8_1((const float*) attn.p, xq2.p, qdim, T, st);
-            basalt::kernels::native_mmvq(wo->type, wo->ptr, xq2.p, (float*) attn_out.p, qdim, D, T, st);
+            quantize_rows((const float*) attn.p, xq2.p, qdim, T, st);
+            mmvq_rows(wo->type, wo->ptr, xq2.p, (float*) attn_out.p, qdim, D, T, st);
             basalt::kernels::add_inplace((float*) x.p, (const float*) attn_out.p, (int64_t) T * D, st);
 
             if (!p.geo.is_moe(l)) {
@@ -417,24 +454,23 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 Dev fg, fu, fh, hq, fout;
                 if (!alloc(fg, (size_t) T * DENSE_FF * sizeof(float), "fg", err) ||
                     !alloc(fu, (size_t) T * DENSE_FF * sizeof(float), "fu", err) ||
-                    !alloc(hq, basalt::kernels::native_q8_1_bytes(DENSE_FF, T), "hq", err) ||
+                    !alloc(hq, q8_1_bytes_rows(DENSE_FF, T), "hq", err) ||
                     !alloc(fout, (size_t) T * D * sizeof(float), "fout", err) ||
                     (clamp > 0.0f && !alloc(fh, (size_t) T * DENSE_FF * sizeof(float), "fh", err)))
                     return false;
                 basalt::kernels::rms_norm_rows((const float*) x.p, (const float*) ffn_norm->ptr, (float*) xn.p, T, D,
                                                p.geo.rms_eps, st);
-                basalt::kernels::native_quantize_q8_1((const float*) xn.p, xq.p, D, T, st);
-                basalt::kernels::native_mmvq(wgate->type, wgate->ptr, xq.p, (float*) fg.p, D, DENSE_FF, T, st);
-                basalt::kernels::native_mmvq(wup->type, wup->ptr, xq.p, (float*) fu.p, D, DENSE_FF, T, st);
+                quantize_rows((const float*) xn.p, xq.p, D, T, st);
+                mmvq_rows(wgate->type, wgate->ptr, xq.p, (float*) fg.p, D, DENSE_FF, T, st);
+                mmvq_rows(wup->type, wup->ptr, xq.p, (float*) fu.p, D, DENSE_FF, T, st);
                 if (clamp > 0.0f) {
                     kernels::swiglu_postclamp((const float*) fg.p, (const float*) fu.p, clamp, (float*) fh.p,
                                               (int64_t) T * DENSE_FF, st);
-                    basalt::kernels::native_quantize_q8_1((const float*) fh.p, hq.p, DENSE_FF, T, st);
+                    quantize_rows((const float*) fh.p, hq.p, DENSE_FF, T, st);
                 } else {
-                    basalt::kernels::native_swiglu_quantize_q8_1((const float*) fg.p, (const float*) fu.p, hq.p,
-                                                                 DENSE_FF, T, st);
+                    swiglu_quantize_rows((const float*) fg.p, (const float*) fu.p, hq.p, DENSE_FF, T, st);
                 }
-                basalt::kernels::native_mmvq(wdown->type, wdown->ptr, hq.p, (float*) fout.p, DENSE_FF, D, T, st);
+                mmvq_rows(wdown->type, wdown->ptr, hq.p, (float*) fout.p, DENSE_FF, D, T, st);
                 basalt::kernels::add_inplace((float*) x.p, (const float*) fout.p, (int64_t) T * D, st);
                 prof.end(0, st);
                 continue;
@@ -495,7 +531,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 !alloc(weights_d, (size_t) T * K * sizeof(float), "weights", err) ||
                 !alloc(sgate, (size_t) T * FF * sizeof(float), "sgate", err) ||
                 !alloc(sup, (size_t) T * FF * sizeof(float), "sup", err) ||
-                !alloc(hq, basalt::kernels::native_q8_1_bytes(FF, T), "hq", err) ||
+                !alloc(hq, q8_1_bytes_rows(FF, T), "hq", err) ||
                 !alloc(shared_dev, (size_t) T * D * sizeof(float), "shared", err) ||
                 !alloc(y, (size_t) D * sizeof(float), "y", err) ||
                 !alloc(moe_dev, (size_t) T * D * sizeof(float), "moe", err) ||
@@ -518,18 +554,17 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                     "ids", err))
                 return false;
 
-            basalt::kernels::native_quantize_q8_1((const float*) xn.p, xq.p, D, T, st);
-            basalt::kernels::native_mmvq(sg->type, sg->ptr, xq.p, (float*) sgate.p, D, FF, T, st);
-            basalt::kernels::native_mmvq(su->type, su->ptr, xq.p, (float*) sup.p, D, FF, T, st);
+            quantize_rows((const float*) xn.p, xq.p, D, T, st);
+            mmvq_rows(sg->type, sg->ptr, xq.p, (float*) sgate.p, D, FF, T, st);
+            mmvq_rows(su->type, su->ptr, xq.p, (float*) sup.p, D, FF, T, st);
             if (clamp_shexp > 0.0f) {
                 kernels::swiglu_postclamp((const float*) sgate.p, (const float*) sup.p, clamp_shexp, (float*) sh.p,
                                           (int64_t) T * FF, st);
-                basalt::kernels::native_quantize_q8_1((const float*) sh.p, hq.p, FF, T, st);
+                quantize_rows((const float*) sh.p, hq.p, FF, T, st);
             } else {
-                basalt::kernels::native_swiglu_quantize_q8_1((const float*) sgate.p, (const float*) sup.p, hq.p, FF, T,
-                                                             st);
+                swiglu_quantize_rows((const float*) sgate.p, (const float*) sup.p, hq.p, FF, T, st);
             }
-            basalt::kernels::native_mmvq(sd->type, sd->ptr, hq.p, (float*) shared_dev.p, FF, D, T, st);
+            mmvq_rows(sd->type, sd->ptr, hq.p, (float*) shared_dev.p, FF, D, T, st);
             std::vector<float> shared;
             if (prefix) {
                 shared.resize((size_t) T * D);
@@ -660,15 +695,19 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
         const DevTensor* oh = need("output.weight");
         if (!on || !oh) return false;
         prof.begin(3, st);
+        // A wide step only needs its last row's logits, and T rows of a 128896 vocabulary would not fit the scratch
+        // arena (512 rows is 264 MiB). Up to kStep35MmvqCols rows every row is still produced, as before.
+        const int head_T = T > kStep35MmvqCols ? 1 : T;
+        const float* x_head = (const float*) x.p + (size_t) (T - head_T) * D;
         Dev xn, xq, logits_d;
-        if (!alloc(xn, (size_t) T * D * sizeof(float), "xn", err) ||
-            !alloc(xq, basalt::kernels::native_q8_1_bytes(D, T), "xq", err) ||
-            (!sample && !alloc(logits_d, (size_t) T * p.geo.n_vocab * sizeof(float), "logits", err)))
+        if (!alloc(xn, (size_t) head_T * D * sizeof(float), "xn", err) ||
+            !alloc(xq, q8_1_bytes_rows(D, head_T), "xq", err) ||
+            (!sample && !alloc(logits_d, (size_t) head_T * p.geo.n_vocab * sizeof(float), "logits", err)))
             return false;
-        basalt::kernels::rms_norm_rows((const float*) x.p, (const float*) on->ptr, (float*) xn.p, T, D, p.geo.rms_eps, st);
-        basalt::kernels::native_quantize_q8_1((const float*) xn.p, xq.p, D, T, st);
+        basalt::kernels::rms_norm_rows(x_head, (const float*) on->ptr, (float*) xn.p, head_T, D, p.geo.rms_eps, st);
+        quantize_rows((const float*) xn.p, xq.p, D, head_T, st);   // the normalized row, as before
         auto* head_rows = sample ? sample->logits : static_cast<float*>(logits_d.p);
-        basalt::kernels::native_mmvq(oh->type, oh->ptr, xq.p, head_rows, D, (int) p.geo.n_vocab, T, st);
+        mmvq_rows(oh->type, oh->ptr, xq.p, head_rows, D, (int) p.geo.n_vocab, head_T, st);
         prof.end(3, st);
         if (sample) {
             basalt::kernels::sample_tokens(head_rows, 1, (int) p.geo.n_vocab, sample->history, sample->history_len,
@@ -680,7 +719,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             prof.finish(streams, status);
             return ck(status, "sampler sync", err);
         }
-        logits->resize((size_t) T * p.geo.n_vocab);
+        logits->resize((size_t) head_T * p.geo.n_vocab);
         if (!ck(cudaMemcpyAsync(logits->data(), logits_d.p, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, st),
                 "logits", err)) {
             prof.finish(streams, cudaGetLastError());
@@ -703,6 +742,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
 struct ForwardWorkspace::Arena {
     static constexpr size_t kBytes = 320 * 1024 * 1024;
     int device = -1;
+    size_t capacity = kBytes;
     void* base = nullptr;
     size_t used = 0;
     ~Arena() {
@@ -732,6 +772,27 @@ void ForwardWorkspace::rewind(int device, size_t mark) {
     if (it != arenas_.end()) it->second->used = mark;
 }
 
+bool ForwardWorkspace::reserve(int device, size_t bytes, std::string& err) {
+    auto& slot = arenas_[device];
+    if (!slot) slot = std::make_unique<Arena>();
+    if (slot->base && slot->capacity >= bytes) return true;
+    core::OnDevice here(device);
+    if (slot->base) {
+        // Only ever called before the first forward, so nothing is live in the arena.
+        cudaFree(slot->base);
+        slot->base = nullptr;
+        slot->used = 0;
+    }
+    slot->device = device;
+    slot->capacity = std::max(slot->capacity, bytes);
+    const cudaError_t status = cudaMalloc(&slot->base, slot->capacity);
+    if (status != cudaSuccess) {
+        err = std::string("step35 workspace: ") + cudaGetErrorString(status);
+        return false;
+    }
+    return true;
+}
+
 bool ForwardWorkspace::allocate(size_t bytes, void** out, std::string& err) {
     *out = nullptr;
     if (!bytes) return true;
@@ -744,16 +805,16 @@ bool ForwardWorkspace::allocate(size_t bytes, void** out, std::string& err) {
     if (!slot) slot = std::make_unique<Arena>();
     if (!slot->base) {
         slot->device = device;
-        const cudaError_t status = cudaMalloc(&slot->base, Arena::kBytes);
+        const cudaError_t status = cudaMalloc(&slot->base, slot->capacity);
         if (status != cudaSuccess) {
             err = std::string("step35 workspace: ") + cudaGetErrorString(status);
             return false;
         }
     }
     const size_t offset = (slot->used + 255) & ~size_t(255);
-    if (bytes > Arena::kBytes - offset) {
+    if (bytes > slot->capacity - offset) {
         err = "step35 workspace: forward scratch exhausted (need " + std::to_string(offset + bytes) +
-               " bytes, limit " + std::to_string(Arena::kBytes) + ")";
+               " bytes, limit " + std::to_string(slot->capacity) + ")";
         return false;
     }
     *out = static_cast<uint8_t*>(slot->base) + offset;
@@ -788,15 +849,15 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
 }
 
 bool kv_alloc(const Pack& p, int max_context, KvCache& kv, std::string& err,
-              const std::vector<int>* layer_devices) {
+              const std::vector<int>* layer_devices, int max_step) {
     kv_free(kv);
-    if (max_context < 1 || p.geo.window < 1) {
-        err = "step35 kv: bad context or window";
+    if (max_context < 1 || p.geo.window < 1 || max_step < 1 || max_step > kStep35MaxStep) {
+        err = "step35 kv: bad context, window or step";
         return false;
     }
     kv.max_context = max_context;
     kv.window = p.geo.window;
-    kv.cap = p.geo.window + 8;   // the largest step (forward_step takes at most 8 tokens)
+    kv.cap = p.geo.window + max_step;   // the ring must hold a whole step's rows without overwriting what they read
     const int n = p.geo.n_layers;
     kv.device.assign((size_t) n, 0);
     kv.k.assign((size_t) n, nullptr);

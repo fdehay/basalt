@@ -34,6 +34,7 @@ public:
 private:
     bool ensure_kv(std::string& err);
     bool ensure_experts(std::string& err);
+    bool ensure_scratch(std::string& err);
     bool ensure_tier(std::string& err);
     model::Result run_tokens(const int32_t* tokens, int n, int64_t pos, bool want_logits = true,
                              const DeviceSample* sample = nullptr);

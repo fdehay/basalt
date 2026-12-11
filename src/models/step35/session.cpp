@@ -11,12 +11,29 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::step35 {
 namespace {
 
-constexpr int kStep = 8;   // native_mmvq's columns per call
+/// The rows one forward takes. 8 is the historical value; a wider step stops the layers re-fetching their experts
+/// (see docs/step35-journal.md). BASALT_STEP35_CHUNK overrides it for an experiment.
+int chunk_rows() {
+    static const int rows = [] {
+        const char* e = std::getenv("BASALT_STEP35_CHUNK");
+        const int want = e ? std::atoi(e) : 8;
+        return std::max(1, std::min(want, kStep35MaxStep));
+    }();
+    return rows;
+}
+
+/// The scratch one card needs for a step of `rows`. The arena is reserved before the expert tier sizes itself from
+/// free VRAM, so a wider step costs the tier some slots rather than failing to allocate. A 512-row step measured
+/// 1.17 GiB in the dense layers alone (pp512 at 1 GiB failed with "need 1260789760 bytes").
+size_t arena_bytes_for(int rows) {
+    return rows <= 8 ? size_t(320) << 20 : size_t(1536) << 20;
+}
 
 }  // namespace
 
@@ -40,7 +57,7 @@ bool StepSession::ensure_kv(std::string& err) {
         if (layer_devices_.size() != (size_t) model_.pack().geo.n_layers)
             layer_devices_.assign((size_t) model_.pack().geo.n_layers, 0);
     }
-    if (!kv_alloc(model_.pack(), max_context_, kv_, err, &layer_devices_)) return false;
+    if (!kv_alloc(model_.pack(), max_context_, kv_, err, &layer_devices_, chunk_rows())) return false;
     const Pack& p = model_.pack();
     int64_t bytes = 0;
     for (int l = 0; l < p.geo.n_layers; ++l) {
@@ -59,15 +76,30 @@ bool StepSession::ensure_tier(std::string& err) {
     return model_.ensure_tier(err);
 }
 
+bool StepSession::ensure_scratch(std::string& err) {
+    // At the historical 8-row step the arena is small enough to be allocated lazily, as before, so the expert tier
+    // still sizes itself from all of free VRAM. Reserving it up front is only needed for a wide step, whose scratch
+    // (1.5 GiB) would not fit in what the tier leaves behind.
+    if (chunk_rows() <= 8) return true;
+    const size_t bytes = arena_bytes_for(chunk_rows());
+    std::vector<int> devices;
+    for (int d : layer_devices_)
+        if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
+    for (int d : devices)
+        if (!workspace_.reserve(d, bytes, err)) return false;
+    return true;
+}
+
 model::Result StepSession::prepare() {
     std::string err;
-    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_tier(err))
+    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err) || !ensure_tier(err))
         return {model::Status::Error, "step35: " + err};
     return {};
 }
 
 model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos, bool want_logits, const DeviceSample* sample) {
-    if (n < 1 || n > kStep) return {model::Status::Error, "step35: a step takes 1..8 tokens"};
+    if (n < 1 || n > chunk_rows())
+        return {model::Status::Error, "step35: a step takes 1.." + std::to_string(chunk_rows()) + " tokens"};
     if (pos < 0 || pos + n > max_context_) return {model::Status::Refused, "step35: the context is full"};
     const auto started = std::chrono::steady_clock::now();
     const auto elapsed_ms = [&] {
@@ -75,7 +107,7 @@ model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos,
     };
     {
         std::string err;
-        if (!ensure_kv(err) || !ensure_experts(err) || !ensure_tier(err))
+        if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err) || !ensure_tier(err))
             return {model::Status::Error, "step35: " + err};
         if (basalt::core::diagnostics().profile)
             basalt::log::info("basalt step35", "after ensure experts/kv/tier T=%d wall_ms=%.3f", n, elapsed_ms());
@@ -89,7 +121,9 @@ model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos,
                 return {model::Status::Error, "step35: " + err};
         }
         logits_ = std::move(logits);
-        logits_rows_ = want_logits ? n : 0;
+        logits_rows_ = want_logits && model_.pack().geo.n_vocab > 0
+                            ? (int) (logits_.size() / (size_t) model_.pack().geo.n_vocab)
+                            : 0;
         logits_on_device_ = sample != nullptr;
         pos_ = pos + n;
         if (basalt::core::diagnostics().profile)
@@ -116,7 +150,7 @@ model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
     if (r.pos != pos_) return {model::Status::Error, "step35: prefill out of order"};
     int done = 0;
     while (done < r.n_tokens) {
-        const int n = std::min(kStep, r.n_tokens - done);
+        const int n = std::min(chunk_rows(), r.n_tokens - done);
         {
             model::Result res = run_tokens(r.tokens + done, n, r.pos + done, done + n == r.n_tokens);
             if (!res.ok()) return res;

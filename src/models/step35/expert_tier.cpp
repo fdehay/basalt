@@ -69,9 +69,30 @@ bool Step35ExpertTier::begin_layer(int layer, const int32_t* ids, int k, const u
         err = "step35 tier: not open";
         return false;
     }
-    if (k < 0 || k > (int) slots_.size()) {
-        err = "step35 tier: a layer needs more experts than the tier has slots";
+    if (k < 0) {
+        err = "step35 tier: a negative expert count";
         return false;
+    }
+    // A wide step lists the same expert once per token that selected it, so the slots only have to cover the
+    // distinct ones: one layer holds at most n_expert of them however many rows the step has.
+    {
+        std::vector<char> seen((size_t) pack_.geo.n_expert, 0);
+        int distinct = 0;
+        for (int i = 0; i < k; ++i) {
+            const int e = ids[i];
+            if (e < 0 || e >= pack_.geo.n_expert) {
+                err = "step35 tier: expert id out of range";
+                return false;
+            }
+            if (!seen[(size_t) e]) {
+                seen[(size_t) e] = 1;
+                ++distinct;
+            }
+        }
+        if (distinct > (int) slots_.size()) {
+            err = "step35 tier: a layer needs more experts than the tier has slots";
+            return false;
+        }
     }
     // The copy stream may recycle slots only after the compute stream has finished the previous layer's experts.
     if (cudaEventRecord(sync_event_, (cudaStream_t) stream) != cudaSuccess ||

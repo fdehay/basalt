@@ -13,6 +13,14 @@ namespace basalt::models::step35 {
 
 class Step35ExpertTier;
 
+/// The most rows one forward takes. The expert tier is sized in expert blobs and a layer holds 288 of them, so a
+/// forward only stops re-fetching them once the rows are many: at 8 rows a layer needs ~57 distinct experts and
+/// misses most of them, at 512 it needs all 288 exactly once.
+inline constexpr int kStep35MaxStep = 512;
+
+/// native_mmvq's activation columns per call. A wider row batch is run in slices of this many columns.
+inline constexpr int kStep35MmvqCols = 8;
+
 /// Persistent device scratch for the forward. One fixed arena per card; consecutive steps never free or reallocate it.
 class ForwardWorkspace {
 public:
@@ -21,6 +29,9 @@ public:
     ForwardWorkspace(const ForwardWorkspace&) = delete;
     ForwardWorkspace& operator=(const ForwardWorkspace&) = delete;
     bool allocate(size_t bytes, void** out, std::string& err);
+    /// Allocates the card's arena up front at `bytes`, so a caller that sizes something else from free VRAM afterwards
+    /// (the expert tier) leaves room for it.
+    bool reserve(int device, size_t bytes, std::string& err);
     void reset();
     size_t mark(int device) const;
     void rewind(int device, size_t mark);
@@ -66,8 +77,9 @@ struct KvCache {
 };
 
 /// Allocates the caches on the current device. False with `err` on failure (nothing left allocated).
+/// `max_step` is the largest row batch a forward will take: the SWA ring holds window + max_step cells.
 bool kv_alloc(const Pack& p, int max_context, KvCache& kv, std::string& err,
-              const std::vector<int>* layer_devices = nullptr);
+              const std::vector<int>* layer_devices = nullptr, int max_step = 8);
 void kv_free(KvCache& kv);
 
 /// Optional single-row decode sink. The logits and pick buffers belong to the session on the head GPU.
