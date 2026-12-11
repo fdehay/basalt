@@ -30,6 +30,33 @@ Extra copy streams buy nothing; the copy path is already at the gen3 link rate.
 
 ---
 
+## 2026-12-11 — Pinned router-id staging: **no effect, reverted**
+
+**Tried:** the ids readback (`forward.cpp`) copies device-to-host into a pageable `std::vector`,
+which cannot return until the copy completes, so it drains the compute stream once per MoE layer
+and sits before the shared-expert work is enqueued. Staged the ids in pinned memory on a
+non-blocking stream, ordered after the router with an event, enqueued the shared expert first and
+moved the host wait to just before `begin_layer`. Bitwise-neutral by construction.
+
+Baseline: commit `375e909db`, split, `--gpu-share 2,1`, default tier, context 8192.
+
+| test | baseline | with id staging | delta |
+|---|---:|---:|---:|
+| pp512 | 18.03 tok/s | 18.05 tok/s | +0.09% |
+| conv decode | 16.36 tok/s | 16.21 tok/s | -0.96% |
+
+One run per arm, so the decode delta is inside what a single run can tell us; the prefill delta is
+well inside the 0.06% spread measured earlier the same day.
+
+**Verdict: reverted.** No measurable win, and the change adds a staging stream, two events and a
+pinned buffer per card. The shared-expert work it overlaps is too small to matter. The per-layer
+host wait itself is not removable — the layer's copies need that layer's ids.
+
+**What this does not disprove:** the host is still the bottleneck (one core at ~100%, GPU
+alternating busy/idle). The lever is bytes copied, not where the host waits.
+
+---
+
 ## 2026-12-11 — Split cut weighted by PCIe bandwidth (no code change)
 
 **Changed:** nothing in the engine. `--gpu-share 2,1` instead of the default free-VRAM split.
