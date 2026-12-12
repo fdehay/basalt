@@ -88,6 +88,11 @@ Tier slots 1567/1848 → 1459/1740 (−108/card, −7%, as predicted); per-layer
 6444 → 2191, −66%) — fewer chunks re-touching the same ~200-distinct working set. Design:
 `design/step35-chunk-raise-design.md`. Next: C2 MoE T-batching for 4096/8192.
 
+Q9.2 scaling (split `--gpu-share 2,1`, grouped): pp16384 **103.32**, pp32768 **96.47** (vs 61.39 at chunk 512,
++57%), pp65536 **82.75** tok/s. Main-card tier slots 1459 → 1382 → 1232 as KV grows (full layers' KV on the
+main card: 8 layers ≈ 3.2 GB at 100k). 65k prefill in ~13 min; 100k extrapolates to ~22 min at chunk 2048
+(vs ~39 min at 512). C2 (8192) is the remaining prefill lever.
+
 ---
 
 ## 2026-12-12 — Tier floors A/B: **no gain** (branch `step35-cpu-pool`, opt-in)
