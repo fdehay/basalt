@@ -669,6 +669,95 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             prof.begin(2, st);
             if (!ck(cudaMemsetAsync(moe_dev.p, 0, (size_t) T * D * sizeof(float), st), "moe zero", err))
                 return false;
+            // Grouped prefill (T > 1, tier path): all entries through native_expert_grouped in per-expert groups
+            // instead of per-pair mmvq launches. Misses are still copied by begin_layer above (the CPU grouped
+            // dispatch is a later task); the grouped kernel only removes launches and per-token weight re-reads.
+            // Bitwise vs the per-pair loop: grouped decode-once is bitwise per entry (native_expert_parity at this
+            // geometry) and moe_combine sums in (t, kk) order like add_scaled (ops parity, bitwise).
+            bool grouped = false;
+            basalt::kernels::NativeExpertLayout grp_layout;
+            size_t grp_scratch = 0;
+            if (T > 1 && tier_l && !use_cpu && !prefix &&
+                basalt::kernels::native_expert_supported(el->gu_type, el->d_type, D, FF)) {
+                grp_layout = basalt::kernels::native_expert_layout(el->gu_type, el->d_type, D, FF, clamp_exp);
+                grp_scratch = basalt::kernels::native_expert_scratch_bytes(grp_layout, (int64_t) T * K);
+                grouped = true;
+            }
+            if (grouped) {
+                const int n_entries = T * K;
+                std::vector<int> group_of((size_t) NE, -1);
+                std::vector<int> uniq;
+                for (int i = 0; i < n_entries; ++i) {
+                    const int e = host_ids[(size_t) i];
+                    if (group_of[(size_t) e] < 0) {
+                        group_of[(size_t) e] = (int) uniq.size();
+                        uniq.push_back(e);
+                    }
+                }
+                const int n_groups = (int) uniq.size();
+                std::vector<unsigned long long> grp_ptr((size_t) n_groups);
+                std::vector<int32_t> grp_start((size_t) n_groups + 1, 0), ent_tok((size_t) n_entries), ent_dst((size_t) n_entries);
+                for (int i = 0; i < n_entries; ++i) {
+                    const int g = group_of[(size_t) host_ids[(size_t) i]];
+                    grp_ptr[(size_t) g] = (unsigned long long) tier_blobs[(size_t) i];
+                }
+                // grp_start[g] = first entry of group g in ent order; entries are appended group by group below.
+                // Rebuild in group order: ent_* arrays are indexed by grouped position, ent_dst maps back.
+                {
+                    std::vector<int> cursor((size_t) n_groups, 0);
+                    std::vector<int32_t> g_tok((size_t) n_entries), g_dst((size_t) n_entries);
+                    std::vector<int> cnt((size_t) n_groups, 0);
+                    for (int i = 0; i < n_entries; ++i) cnt[(size_t) group_of[(size_t) host_ids[(size_t) i]]]++;
+                    int running = 0;
+                    for (int g = 0; g < n_groups; ++g) {
+                        grp_start[(size_t) g] = running;
+                        cursor[(size_t) g] = running;
+                        running += cnt[(size_t) g];
+                    }
+                    grp_start[(size_t) n_groups] = running;
+                    for (int i = 0; i < n_entries; ++i) {
+                        const int g = group_of[(size_t) host_ids[(size_t) i]];
+                        const int pos = cursor[(size_t) g]++;
+                        g_tok[(size_t) pos] = i / K;
+                        g_dst[(size_t) pos] = i;
+                    }
+                    ent_tok = std::move(g_tok);
+                    ent_dst = std::move(g_dst);
+                }
+                Dev grp_ptr_d, grp_start_d, ngroups_d, ent_tok_d, ent_dst_d, y_entries, scratch_d;
+                int ngroups_host = n_groups;
+                if (!alloc(grp_ptr_d, (size_t) n_groups * 8, "grp ptr", err) ||
+                    !alloc(grp_start_d, (size_t) (n_groups + 1) * 4, "grp start", err) ||
+                    !alloc(ngroups_d, 4, "grp n", err) ||
+                    !alloc(ent_tok_d, (size_t) n_entries * 4, "ent tok", err) ||
+                    !alloc(ent_dst_d, (size_t) n_entries * 4, "ent dst", err) ||
+                    !alloc(y_entries, (size_t) n_entries * D * sizeof(float), "grouped out", err) ||
+                    !alloc(scratch_d, grp_scratch, "grouped scratch", err))
+                    return false;
+                if (!ck(cudaMemcpyAsync(grp_ptr_d.p, grp_ptr.data(), grp_ptr.size() * 8, cudaMemcpyHostToDevice, st), "grp ptr copy", err) ||
+                    !ck(cudaMemcpyAsync(grp_start_d.p, grp_start.data(), grp_start.size() * 4, cudaMemcpyHostToDevice, st), "grp start copy", err) ||
+                    !ck(cudaMemcpyAsync(ngroups_d.p, &ngroups_host, 4, cudaMemcpyHostToDevice, st), "grp n copy", err) ||
+                    !ck(cudaMemcpyAsync(ent_tok_d.p, ent_tok.data(), ent_tok.size() * 4, cudaMemcpyHostToDevice, st), "ent tok copy", err) ||
+                    !ck(cudaMemcpyAsync(ent_dst_d.p, ent_dst.data(), ent_dst.size() * 4, cudaMemcpyHostToDevice, st), "ent dst copy", err))
+                    return false;
+                for (int i = 0; i < n_entries; ++i) tier_l->wait_expert(i, st);
+                if (clamp_exp > 0.0f) {
+                    basalt::kernels::native_expert_grouped_clamped(grp_layout, clamp_exp, (const unsigned long long*) grp_ptr_d.p,
+                                                                   (const int32_t*) grp_start_d.p, (const int32_t*) ngroups_d.p,
+                                                                   (const int32_t*) ent_dst_d.p, (const int32_t*) ent_tok_d.p,
+                                                                   n_groups, n_entries, xq.p, scratch_d.p,
+                                                                   (float*) y_entries.p, st);
+                } else {
+                    basalt::kernels::native_expert_grouped(grp_layout, (const unsigned long long*) grp_ptr_d.p,
+                                                           (const int32_t*) grp_start_d.p, (const int32_t*) ngroups_d.p,
+                                                           (const int32_t*) ent_dst_d.p, (const int32_t*) ent_tok_d.p,
+                                                           n_groups, n_entries, xq.p, scratch_d.p,
+                                                           (float*) y_entries.p, st);
+                }
+                kernels::moe_combine((const float*) y_entries.p, (const float*) weights_d.p, (float*) moe_dev.p, T, K, D,
+                                     st);
+                if (prof.on) prof.experts += n_entries;
+            } else {
             const size_t xq_col = basalt::kernels::native_q8_1_bytes(D, 1);
             for (int t = 0; t < T; ++t) {
                 const uint8_t* xt = (const uint8_t*) xq.p + (size_t) t * xq_col;
@@ -712,6 +801,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                     }
                 }
             }
+            }  // else (per-pair)
             if (use_cpu) {
                 if (cpu_batch) cpu_pool->finish_split_multi_native();
                 int mi = 0;
