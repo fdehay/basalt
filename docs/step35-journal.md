@@ -30,6 +30,38 @@ Extra copy streams buy nothing; the copy path is already at the gen3 link rate.
 
 ---
 
+## 2026-12-12 — Grouped expert prefill: **+5%**, CPU prefill tried and abandoned (branch `step35-cpu-pool`)
+
+**Changed:** prefill (T>1) computes tier experts in per-expert groups through `native_expert_grouped[_clamped]`
+(Q3_K/Q4_K are in its format list — verified with `native_expert_parity --synthetic q3_k/q4_k@4096:1280`, 0 failures;
+the earlier "IQ-only" assumption was wrong) instead of per-pair single-column `mmvq` launches, merged by the new
+`moe_combine` glue kernel (bitwise vs per-entry `add_scaled` at T=1/5/64 — it needs rn mul-then-add, not FFMA:
+`add_scaled` emits FMUL+FADD, SASS-checked). Misses are still copied by `begin_layer` (below). Decode unchanged.
+
+Baseline chunk 512, split `--gpu-share 2,1`, default tier, context 8192 (pp512 context auto):
+
+| test | per-pair | grouped |
+|---|---:|---:|
+| pp512 | 42.96 tok/s | **43.97** |
+| pp16384 | 61.26 tok/s | **64.77** |
+
+**Validation:** session parity grouped (pool off): prefill vs fork 0.903/0.058 (per-pair 0.897/0.058), one-shot vs
+chunked bitwise, top-1s kept. Grouped-vs-per-pair is tolerance-level (different kernel rounding order), so
+decode-vs-full and the SWA-ring comparisons become tolerance-level too (rel RMS 0.07/0.015, same order as the fork
+gap) — chunk-invariance *within* the grouped path is still bitwise.
+
+**CPU prefill (G3) tried, slower, reverted:** extending the decode dispatch to grouped CPU jobs (nt≤8/job, ≤64
+experts/batch, per-entry H2D copies, then a batched staging+scatter variant) measured pp512 **38.65, then 29.94 tok/s**
+— both worse than grouped-GPU 43.97. Profile of a T=511 forward: `moe_host_ms 12398` of `total_ms 12653`, GPU expert
+only 447 ms. Prefill at chunk 512 is not copy-bound: it is expert-compute/launch-bound at ~50 GB/s DRAM aggregate
+on the CPU vs the GPU grouped path, and the batch joins, per-token activation quantize, and row copies eat the
+remainder. The tree is back to exactly the grouped-GPU commit; decode CPU (T=1) is untouched and kept.
+
+**Not done:** chunk-size raise past 512, per-layer residency floors, profiles, making pool+promote+grouped the
+default. Prefill's remaining lever is grouped-kernel efficiency for K-quants / larger chunks, not the CPU path.
+
+---
+
 ## 2026-12-12 — Tier-size sweep, and promotion: **+15% on conv decode** (branch `step35-cpu-pool`, opt-in)
 
 **Changed (measurement):** tier size sweep with the CPU pool on (12 workers, split `--gpu-share 2,1`, cut layers
