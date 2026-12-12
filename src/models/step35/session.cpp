@@ -40,9 +40,10 @@ size_t arena_bytes_for(int rows, const Pack& p) {
     const auto f = [&](int64_t n) { return (size_t) (T * n * 4); };  // fp32 rows
     const auto q8 = [&](int64_t cols) { return (size_t) (T * (cols / 32) * 36); };  // Q8_1 rows
     const int64_t FF = p.geo.n_ff_exp, K = p.geo.n_used;
+    const int64_t S = 512;  // MoE compute is token-sliced at 512 rows inside the forward (see forward.cpp)
     size_t attn = f(D) + f(D) + 3 * f(qdim) + 2 * f(kvdim) + f(D) + q8(D) + q8(qdim) + f(96);
-    size_t moe = f(288) + 2 * f(FF) + q8(FF) + 2 * f(D) + f(FF) + (size_t) (T * K * D * 4) +
-                 (size_t) (T * K * FF * 4 * 2) + q8(FF);  // grouped y_entries + acc/probs scratch
+    size_t moe = f(288) + 2 * f(FF) + q8(FF) + 2 * f(D) + f(FF) + (size_t) (S * K * D * 4) +
+                 (size_t) (S * K * FF * 4 * 2) + q8(FF);  // slice-sized grouped y_entries + acc/probs scratch
     size_t peak = f(D) + attn + moe;  // x persists over the whole forward
     size_t bytes = peak + peak / 7;   // ~15% headroom
     return std::max(bytes, size_t(320) << 20);

@@ -1,8 +1,8 @@
-// tests/models/step35/longprompt_parity_test.cpp - a 4096-token prompt prefilled through one StepSession at the
+// tests/models/step35/longprompt_parity_test.cpp - a 8192-token prompt prefilled through one StepSession at the
 // process's BASALT_STEP35_CHUNK size, printing a last-row logit checksum. Run twice with different chunk sizes
-// (512 vs 2048) and compare: chunk-size invariance must hold bitwise (identical kernels per row/entry regardless
-// of chunking; boundaries are multiples of the 8-row attention group). Single session per process by design:
-// the session parity test holds several live sessions and cannot fit large-chunk workspaces.
+// (512 vs 2048 vs 8192) and compare: chunk-size invariance must hold bitwise (identical kernels per row/entry
+// regardless of chunking; boundaries are multiples of the 8-row attention group). Single session per process by
+// design: the session parity test holds several live sessions and cannot fit large-chunk workspaces.
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
 #include "models/step35/model.hpp"
@@ -49,21 +49,25 @@ int main(int argc, char** argv) {
         std::printf("experts: %s\n", err.c_str());
         return 1;
     }
-    std::vector<int32_t> lp(4096);
-    for (int i = 0; i < 4096; ++i) lp[(size_t) i] = (int32_t) ((i * 37) % 50000);
-    basalt::models::step35::StepSession ls(model, pack, 4608);
+    const char* pn = std::getenv("PROMPT_N");
+    const int prompt_n = pn ? std::max(1, std::atoi(pn)) : 8192;
+    const char* ps = std::getenv("PROMPT_SEED");
+    const int prompt_seed = ps ? std::atoi(ps) : 37;
+    std::vector<int32_t> lp((size_t) prompt_n);
+    for (int i = 0; i < prompt_n; ++i) lp[(size_t) i] = (int32_t) (((i + prompt_seed) * 37) % 50000);
+    basalt::models::step35::StepSession ls(model, pack, prompt_n + 512);
     const auto prep = ls.prepare();
     if (!prep.ok()) {
         std::printf("longprompt prepare failed: %s\n", prep.message.c_str());
         return 1;
     }
     const char* ce = std::getenv("BASALT_STEP35_CHUNK");
-    const int lchunk = std::max(1, std::min(ce ? std::atoi(ce) : 512, 4096));
+    const int lchunk = std::max(1, std::min(ce ? std::atoi(ce) : 512, 8192));
     std::printf("longprompt chunk size: %d\n", lchunk);
-    for (int off = 0; off < 4096; off += lchunk) {
+    for (int off = 0; off < prompt_n; off += lchunk) {
         basalt::model::PrefillRequest r;
         r.tokens = lp.data() + off;
-        r.n_tokens = std::min(lchunk, 4096 - off);
+        r.n_tokens = std::min(lchunk, prompt_n - off);
         r.pos = off;
         const auto rr = ls.prefill_chunk(r);
         if (!rr.ok()) {
@@ -81,5 +85,12 @@ int main(int argc, char** argv) {
     for (float v : ll) sum += (double) v;
     const long argmax = (long) (std::max_element(ll.begin(), ll.end()) - ll.begin());
     std::printf("longprompt checksum: sum=%.10f argmax=%ld\n", sum, argmax);
+    if (const char* out_path = std::getenv("LONGPROMPT_OUT")) {
+        FILE* f = std::fopen(out_path, "wb");
+        if (f) {
+            std::fwrite(ll.data(), sizeof(float), ll.size(), f);
+            std::fclose(f);
+        }
+    }
     return 0;
 }

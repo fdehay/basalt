@@ -706,85 +706,101 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             // geometry) and moe_combine sums in (t, kk) order like add_scaled (ops parity, bitwise).
             bool grouped = false;
             basalt::kernels::NativeExpertLayout grp_layout;
-            size_t grp_scratch = 0;
             if (T > 1 && tier_l && !use_cpu && !prefix &&
                 basalt::kernels::native_expert_supported(el->gu_type, el->d_type, D, FF)) {
                 grp_layout = basalt::kernels::native_expert_layout(el->gu_type, el->d_type, D, FF, clamp_exp);
-                grp_scratch = basalt::kernels::native_expert_scratch_bytes(grp_layout, (int64_t) T * K);
                 grouped = true;
             }
             if (grouped) {
-                const int n_entries = T * K;
-                std::vector<int> group_of((size_t) NE, -1);
-                std::vector<int> uniq;
-                std::vector<int> first_entry;  // per group: first entry index (for wait_expert)
-                for (int i = 0; i < n_entries; ++i) {
-                    const int e = host_ids_ptr[(size_t) i];
-                    if (group_of[(size_t) e] < 0) {
-                        group_of[(size_t) e] = (int) uniq.size();
-                        uniq.push_back(e);
-                        first_entry.push_back(i);
+                // Token slices of at most 512 rows: y_entries and the grouped scratch stay slice-sized however
+                // wide the step is (8192 rows need 1 GB unbatched). The tier lookup above is still once per layer
+                // over all entries, so delivery amortizes over the whole step; slices only batch the compute.
+                // moe_combine writes disjoint token rows per slice, in the same (t, kk) order - bitwise.
+                for (int t0 = 0; t0 < T; t0 += 512) {
+                    const int t1 = std::min(t0 + 512, T);
+                    const int e0 = t0 * K, e1 = t1 * K, n_entries = e1 - e0;
+                    std::vector<int> group_of((size_t) NE, -1);
+                    std::vector<int> uniq;
+                    std::vector<int> first_entry;  // per group: global first entry index (for wait_expert)
+                    for (int i = e0; i < e1; ++i) {
+                        const int e = host_ids_ptr[(size_t) i];
+                        if (group_of[(size_t) e] < 0) {
+                            group_of[(size_t) e] = (int) uniq.size();
+                            uniq.push_back(e);
+                            first_entry.push_back(i);
+                        }
                     }
-                }
-                const int n_groups = (int) uniq.size();
-                unsigned long long* grp_ptr = (unsigned long long*) pinned_grp_ptr.p;
-                int32_t* grp_start = (int32_t*) pinned_grp_start.p;
-                int32_t* ent_tok = (int32_t*) pinned_ent_tok.p;
-                int32_t* ent_dst = (int32_t*) pinned_ent_dst.p;
-                for (int g = 0; g < n_groups; ++g) grp_start[g] = 0;
-                {
-                    std::vector<int> cursor((size_t) n_groups, 0);
-                    std::vector<int> cnt((size_t) n_groups, 0);
-                    for (int i = 0; i < n_entries; ++i) cnt[(size_t) group_of[(size_t) host_ids_ptr[(size_t) i]]]++;
-                    int running = 0;
-                    for (int g = 0; g < n_groups; ++g) {
-                        grp_start[g] = running;
-                        cursor[(size_t) g] = running;
-                        grp_ptr[g] = (unsigned long long) tier_blobs[(size_t) first_entry[(size_t) g]];
-                        running += cnt[(size_t) g];
+                    const int n_groups = (int) uniq.size();
+                    unsigned long long* grp_ptr = (unsigned long long*) pinned_grp_ptr.p;
+                    int32_t* grp_start = (int32_t*) pinned_grp_start.p;
+                    int32_t* ent_tok = (int32_t*) pinned_ent_tok.p;
+                    int32_t* ent_dst = (int32_t*) pinned_ent_dst.p;
+                    for (int g = 0; g < n_groups; ++g) grp_start[g] = 0;
+                    {
+                        std::vector<int> cursor((size_t) n_groups, 0);
+                        std::vector<int> cnt((size_t) n_groups, 0);
+                        for (int i = e0; i < e1; ++i) cnt[(size_t) group_of[(size_t) host_ids_ptr[(size_t) i]]]++;
+                        int running = 0;
+                        for (int g = 0; g < n_groups; ++g) {
+                            grp_start[g] = running;
+                            cursor[(size_t) g] = running;
+                            grp_ptr[g] = (unsigned long long) tier_blobs[(size_t) first_entry[(size_t) g]];
+                            running += cnt[(size_t) g];
+                        }
+                        grp_start[n_groups] = running;
+                        for (int i = e0; i < e1; ++i) {
+                            const int g = group_of[(size_t) host_ids_ptr[(size_t) i]];
+                            const int pos = cursor[(size_t) g]++;
+                            ent_tok[pos] = i / K;          // global token (xq is full-width)
+                            ent_dst[pos] = i - e0;         // slice-local entry (y_entries is slice-sized)
+                        }
                     }
-                    grp_start[n_groups] = running;
-                    for (int i = 0; i < n_entries; ++i) {
-                        const int g = group_of[(size_t) host_ids_ptr[(size_t) i]];
-                        const int pos = cursor[(size_t) g]++;
-                        ent_tok[pos] = i / K;
-                        ent_dst[pos] = i;
+                    struct SliceScratch {
+                        ForwardWorkspace& workspace;
+                        int device;
+                        size_t mark;
+                        ~SliceScratch() { workspace.rewind(device, mark); }
+                    } slice_scratch{scratch_workspace, dev_of(l), scratch_workspace.mark(dev_of(l))};
+                    Dev grp_ptr_d, grp_start_d, ngroups_d, ent_tok_d, ent_dst_d, y_entries, scratch_d;
+                    int ngroups_host = n_groups;
+                    const size_t slice_scratch_bytes =
+                        basalt::kernels::native_expert_scratch_bytes(grp_layout, (int64_t) n_entries);
+                    if (!alloc(grp_ptr_d, (size_t) n_groups * 8, "grp ptr", err) ||
+                        !alloc(grp_start_d, (size_t) (n_groups + 1) * 4, "grp start", err) ||
+                        !alloc(ngroups_d, 4, "grp n", err) ||
+                        !alloc(ent_tok_d, (size_t) n_entries * 4, "ent tok", err) ||
+                        !alloc(ent_dst_d, (size_t) n_entries * 4, "ent dst", err) ||
+                        !alloc(y_entries, (size_t) n_entries * D * sizeof(float), "grouped out", err) ||
+                        !alloc(scratch_d, slice_scratch_bytes, "grouped scratch", err))
+                        return false;
+                    if (!ck(cudaMemcpyAsync(grp_ptr_d.p, grp_ptr, (size_t) n_groups * 8, cudaMemcpyHostToDevice, st), "grp ptr copy", err) ||
+                        !ck(cudaMemcpyAsync(grp_start_d.p, grp_start, (size_t) (n_groups + 1) * 4, cudaMemcpyHostToDevice, st), "grp start copy", err) ||
+                        !ck(cudaMemcpyAsync(ngroups_d.p, &ngroups_host, 4, cudaMemcpyHostToDevice, st), "grp n copy", err) ||
+                        !ck(cudaMemcpyAsync(ent_tok_d.p, ent_tok, (size_t) n_entries * 4, cudaMemcpyHostToDevice, st), "ent tok copy", err) ||
+                        !ck(cudaMemcpyAsync(ent_dst_d.p, ent_dst, (size_t) n_entries * 4, cudaMemcpyHostToDevice, st), "ent dst copy", err))
+                        return false;
+                    // One wait per distinct expert (all its entries share the slot), not per entry.
+                    for (int g = 0; g < n_groups; ++g) tier_l->wait_expert(first_entry[(size_t) g], st);
+                    if (clamp_exp > 0.0f) {
+                        basalt::kernels::native_expert_grouped_clamped(grp_layout, clamp_exp, (const unsigned long long*) grp_ptr_d.p,
+                                                                       (const int32_t*) grp_start_d.p, (const int32_t*) ngroups_d.p,
+                                                                       (const int32_t*) ent_dst_d.p, (const int32_t*) ent_tok_d.p,
+                                                                       n_groups, n_entries, xq.p, scratch_d.p,
+                                                                       (float*) y_entries.p, st);
+                    } else {
+                        basalt::kernels::native_expert_grouped(grp_layout, (const unsigned long long*) grp_ptr_d.p,
+                                                               (const int32_t*) grp_start_d.p, (const int32_t*) ngroups_d.p,
+                                                               (const int32_t*) ent_dst_d.p, (const int32_t*) ent_tok_d.p,
+                                                               n_groups, n_entries, xq.p, scratch_d.p,
+                                                               (float*) y_entries.p, st);
                     }
+                    kernels::moe_combine((const float*) y_entries.p, (const float*) weights_d.p + (size_t) e0,
+                                         (float*) moe_dev.p + (size_t) t0 * D, t1 - t0, K, D, st);
+                    if (prof.on) prof.experts += n_entries;
+                    // The pinned host tables are reused by the next slice; their async H2D copies must have
+                    // completed before the host overwrites them (and the arena rewind below reuses device memory).
+                    if (!ck(cudaStreamSynchronize(st), "grouped slice", err)) return false;
                 }
-                Dev grp_ptr_d, grp_start_d, ngroups_d, ent_tok_d, ent_dst_d, y_entries, scratch_d;
-                int ngroups_host = n_groups;
-                if (!alloc(grp_ptr_d, (size_t) n_groups * 8, "grp ptr", err) ||
-                    !alloc(grp_start_d, (size_t) (n_groups + 1) * 4, "grp start", err) ||
-                    !alloc(ngroups_d, 4, "grp n", err) ||
-                    !alloc(ent_tok_d, (size_t) n_entries * 4, "ent tok", err) ||
-                    !alloc(ent_dst_d, (size_t) n_entries * 4, "ent dst", err) ||
-                    !alloc(y_entries, (size_t) n_entries * D * sizeof(float), "grouped out", err) ||
-                    !alloc(scratch_d, grp_scratch, "grouped scratch", err))
-                    return false;
-                if (!ck(cudaMemcpyAsync(grp_ptr_d.p, grp_ptr, (size_t) n_groups * 8, cudaMemcpyHostToDevice, st), "grp ptr copy", err) ||
-                    !ck(cudaMemcpyAsync(grp_start_d.p, grp_start, (size_t) (n_groups + 1) * 4, cudaMemcpyHostToDevice, st), "grp start copy", err) ||
-                    !ck(cudaMemcpyAsync(ngroups_d.p, &ngroups_host, 4, cudaMemcpyHostToDevice, st), "grp n copy", err) ||
-                    !ck(cudaMemcpyAsync(ent_tok_d.p, ent_tok, (size_t) n_entries * 4, cudaMemcpyHostToDevice, st), "ent tok copy", err) ||
-                    !ck(cudaMemcpyAsync(ent_dst_d.p, ent_dst, (size_t) n_entries * 4, cudaMemcpyHostToDevice, st), "ent dst copy", err))
-                    return false;
-                // One wait per distinct expert (all its entries share the slot), not per entry.
-                for (int g = 0; g < n_groups; ++g) tier_l->wait_expert(first_entry[(size_t) g], st);
-                if (clamp_exp > 0.0f) {
-                    basalt::kernels::native_expert_grouped_clamped(grp_layout, clamp_exp, (const unsigned long long*) grp_ptr_d.p,
-                                                                   (const int32_t*) grp_start_d.p, (const int32_t*) ngroups_d.p,
-                                                                   (const int32_t*) ent_dst_d.p, (const int32_t*) ent_tok_d.p,
-                                                                   n_groups, n_entries, xq.p, scratch_d.p,
-                                                                   (float*) y_entries.p, st);
-                } else {
-                    basalt::kernels::native_expert_grouped(grp_layout, (const unsigned long long*) grp_ptr_d.p,
-                                                           (const int32_t*) grp_start_d.p, (const int32_t*) ngroups_d.p,
-                                                           (const int32_t*) ent_dst_d.p, (const int32_t*) ent_tok_d.p,
-                                                           n_groups, n_entries, xq.p, scratch_d.p,
-                                                           (float*) y_entries.p, st);
-                }
-                kernels::moe_combine((const float*) y_entries.p, (const float*) weights_d.p, (float*) moe_dev.p, T, K, D,
-                                     st);
-                if (prof.on) prof.experts += n_entries;
             } else {
             const size_t xq_col = basalt::kernels::native_q8_1_bytes(D, 1);
             for (int t = 0; t < T; ++t) {

@@ -16,9 +16,11 @@ class Step35ExpertTier;
 
 /// The most rows one forward takes. The expert tier is sized in expert blobs and a layer holds 288 of them, so a
 /// forward only stops re-fetching them once the rows are many: at 8 rows a layer needs ~57 distinct experts and
-/// misses most of them, at 512 it needs all 288 exactly once, at 2048 the per-token delivery cost drops 4x further
-/// (the workspace arena grows to match - see session.cpp arena_bytes_for).
-inline constexpr int kStep35MaxStep = 2048;
+/// misses most of them, at 512 it needs all 288 exactly once, at 6144 the per-token delivery cost drops 12x versus
+/// 512 (the MoE compute is token-sliced inside the forward; the workspace arena grows to fit attention - see
+/// session.cpp arena_bytes_for). Capped at 6144: single forwards above ~6150 rows produce frozen output
+/// (prompt-independent), a pre-existing kernel limit under investigation - chunking above it is safe.
+inline constexpr int kStep35MaxStep = 6144;
 
 /// native_mmvq's activation columns per call. A wider row batch is run in slices of this many columns.
 inline constexpr int kStep35MmvqCols = 8;

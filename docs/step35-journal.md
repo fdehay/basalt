@@ -72,6 +72,24 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-12 — Chunk raise C2: MoE token-slicing, cap 6144: **pp16384 103 → 124 tok/s** (branch `step35-chunk-raise`)
+
+**Changed:** grouped prefill now runs in 512-token slices inside one forward (group tables, `y_entries`, scratch
+per slice; tier `begin_layer` stays once per layer over all entries so delivery amortizes over the whole step;
+per-slice sync before pinned-table reuse — the async-copy race that first showed as NaN; `moe_combine` per slice
+on disjoint rows). `kStep35MaxStep` 2048 → **6144** (not 8192 — see below); arena formula slice-sized.
+
+**Parity:** chunk 512/2048/4096/6144 **bitwise identical** (longprompt driver, 8192-token prompt, per-logit diff
+0.0); slicing is sound. **But single forwards with T in (6144, 6200] produce frozen, prompt-independent output**
+(same argmax/sum across different prompts) — a pre-existing kernel limit (some shared attention/matmul kernel
+truncates rows beyond ~6150), exposed by the cap raise, NOT by the slicing. Backlog Q9.8 tracks the hunt.
+
+**Bench** (split `--gpu-share 2,1`, grouped): pp16384 chunk 2048 **103.32** → chunk 6144 **124.28 tok/s**
+(+20%; +92% over chunk 512's 64.75); pp32768 **114.87** (vs 96.47 at 2048). Tier slots 1332/1613 (arena
+~2.2 GB at 6144 — C3 attention slicing would recover ~250 slots/card if profiling shows tier-bound).
+
+---
+
 ## 2026-12-12 — Q4_K_S bake-off (Q8.1): **quality decisive win, speed small loss**
 
 Converted official Q4_K_S (112 GiB pack, `--verify` OK, 754 tensors). Quality gate (20-chunk wikitext KLD vs
