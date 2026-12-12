@@ -30,6 +30,48 @@ Extra copy streams buy nothing; the copy path is already at the gen3 link rate.
 
 ---
 
+## 2026-12-12 — Quant survey (CPU microbench) and UD download queue (branch `step35-cpu-pool`, no engine change)
+
+**Changed:** nothing in the engine. Measured every candidate quant's CPU expert cost at Step35 geometry
+(4096x1280, `/tmp/step35-cpubench/`, synthetic blobs through `native_fmt`/`native_gu_rows`/`native_down_rows`,
+AVX2 paths — this Xeon has no AVX512-VBMI; parity vs float ref rel 1.4e-3..1.5e-2):
+
+| expert type | blob | T=1 1-thread | T=8 1-thread |
+|---|---:|---:|---:|
+| **Q2_K** | **5.16 MB** | **553 us (9.33 GB/s, 28.4 Gparam/s)** | 3037 us (13.6 GB/s) |
+| Q4_K | 8.85 MB | 674 us (13.45 GB/s) | 3698 us (19.1 GB/s) |
+| Q3_K/Q4_K (current pack) | 7.45 MB | 770 us (9.4 GB/s) | 3885 us (15.4 GB/s) |
+| IQ4_XS | 8.36 MB | 968 us (8.63 GB/s) | 3890 us (17.2 GB/s) |
+| IQ3_XXS | 6.02 MB | 2171 us (2.77 GB/s) | 5312 us (9.07 GB/s) |
+| Q5_0 / Q8_0 | 10.8 / 16.7 MB | 1405 / 995 us | — |
+
+Findings:
+- **Q4_K is faster than Q3_K on CPU despite +19% bytes** (simpler nibble unpack vs Q3_K's split-bit/scale
+  reassembly; single-thread is compute-bound, so bytes don't matter). Multi-thread aggregate converges for all
+  (DRAM ceiling ~60 GB/s).
+- **Q2_K is fastest per expert and smallest** (experts 84 → 62 GiB, +44% tier slots). But: no upstream GGUF
+  (Unsloth `UD-Q2_K_XL` exists — 65.8 GB, calibrated; see queue below), and **`native_mmvq` has no Q2_K kernel**
+  (type 10 absent from its list — decode GPU hits would need a port or grouped-decode routing; the grouped kernel
+  does support Q2_K). Quality at 2 bits is unmeasured and is the deciding gate.
+- **IQ is a CPU dead end**: IQ4_XS 36% slower than Q4_K at T=1, IQ3_XXS 5x slower than copying (codebook dots;
+  this CPU's missing VBMI disables the AVX-512 IQ kernels too).
+- **Q4_0/Q2_0 have no CPU `vec_dot` in Basalt** (`native_fmt` refuses both) — rejected.
+- Correction: `native_expert_grouped` supports K-quants (`GU_FMTS` includes 10-14; `native_expert_parity
+  --synthetic q3_k/q4_k@4096:1280` passes, 0 failures). The design note's "IQ-only" claim was wrong.
+
+**Downloads queued** (`/mnt/hdd1.8/q4ks-gguf/`, HDD 815 GB free; packs will be converted to NVMe `/home`):
+official Q4_K_S (111 GB, running ~40 MB/s), then Unsloth UD-Q2_K_XL (65.8 GB) and UD-Q4_K_XL (122.2 GB)
+(UD-Q4_K_XL keeps Q4_K experts with higher-quants dense — may beat official Q4_K_S on quality at same expert cost).
+
+**Backlog (in order):** (1) convert Q4_K_S (+ UD-Q4_K_XL) and run the bake-off: 20-chunk `ppl_gate` subset +
+conv/pp bench vs Q3_K_M; (2) convert UD-Q2_K_XL and run the same quality gate *before* any kernel work —
+if experts survive 2 bits, port Q2_K `mmvq` (or grouped decode) and bake off speed; (3) chunk raise to 8192 with
+arena/SWA validation (100-200k context track, postponed); (4) per-layer residency floors, shipped profiles +
+prompt seeding; (5) default-on decisions for pool/promote/chunk-512 (need long-context validation first).
+Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (published) / Q4_K_S or UD-Q4_K_XL.
+
+---
+
 ## 2026-12-12 — Grouped expert prefill: **+5%**, CPU prefill tried and abandoned (branch `step35-cpu-pool`)
 
 **Changed:** prefill (T>1) computes tier experts in per-expert groups through `native_expert_grouped[_clamped]`
