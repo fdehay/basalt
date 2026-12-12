@@ -74,6 +74,7 @@ private:
 
     /// Evict one slot and copy expert `e` of `layer` into it. Shared by begin_layer (critical path) and admit_cpu
     /// (after CPU compute). Returns the slot, or -1 with `err` when no slot can be freed or the copy fails.
+    /// With a floor set, victims whose layer holds more than the floor are preferred.
     int admit_miss(int layer, int e, const ExpertLayer* el, std::string& err);
 
     const Pack& pack_;
@@ -91,6 +92,8 @@ private:
     uint64_t steps_ = 0;
     uint64_t token_ = 0;              ///< forwards begun (== tokens at decode, where the CPU path runs)
     bool promote_ = false;            ///< BASALT_STEP35_PROMOTE: admit CPU misses only after they earn a slot
+    int floor_ = 0;                   ///< BASALT_STEP35_TIER_FLOOR: per-layer residency floor (0 = off)
+    std::vector<int> layer_slots_;    ///< [layer] resident slots (floors victim selection)
     std::vector<uint16_t> cpu_uses_;  ///< [layer * n_expert + expert] CPU uses since the last earn (promotion)
     std::vector<uint64_t> last_miss_; ///< [layer * n_expert + expert] token + 1 of the previous miss (0 = never)
     bool lfu_ = true;          ///< frequency-with-aging replacement instead of LRU

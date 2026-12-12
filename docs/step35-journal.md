@@ -72,6 +72,22 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-12 — Tier floors A/B: **no gain** (branch `step35-cpu-pool`, opt-in)
+
+**Changed:** `BASALT_STEP35_TIER_FLOOR=N` makes `admit_miss` prefer victims from layers holding more than N slots
+(per-layer slot counts maintained in the tier; N=0 is today's global LRU/LFU). Default off. Also fixed
+`tier_parity_test` for grouped prefill: T=1 stays bitwise (per-pair both sides), T=8 becomes tolerance
+(rel RMS 0.038, top-1 kept) with second-pass-vs-first-tier-pass bitwise (grouped residency-independence).
+
+pp16384 grouped, split `--gpu-share 2,1`, chunk 512: floor 0 **64.82**, floor 32 **64.80**, floor 48 **64.81**
+tok/s. Floors bind and redistribute (e.g. layer 20: 45→52 resident, misses −3%) but total miss copies do not
+move — F0's distribution already showed why: entry hit rate is ~96% and residency variance tracks routing demand
+(layer 4: 38 resident, fewest misses; layer 28: 104 resident, most misses). Redistribution swaps which layers
+miss. Kept opt-in (default off); a floor may still help under routing skews the bench prompt lacks. The remaining
+prefill lever is chunk size (bytes/token), not residency policy.
+
+---
+
 ## 2026-12-12 — Prefill host fixes (pinned buffers, per-expert waits): **no measurable gain, keep anyway**
 
 **Changed:** router ids + grouped tables now live in pinned host buffers (`cudaHostAlloc` portable, reused per

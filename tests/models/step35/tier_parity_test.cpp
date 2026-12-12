@@ -61,6 +61,33 @@ int main(int argc, char** argv) {
 
     const int T = 8;
     const int32_t tokens[T] = {0, 671, 6102, 294, 8760, 344, 11111, 16};
+    // T=1 (decode): host and tier both run the per-pair mmvq loop, so the bytes being the same must give bitwise
+    // identical logits. This is the tier copy logic's bitwise gate.
+    {
+        basalt::models::step35::KvCache host_kv1, tier_kv1;
+        if (!basalt::models::step35::kv_alloc(model.pack(), 16, host_kv1, err) ||
+            !basalt::models::step35::kv_alloc(model.pack(), 16, tier_kv1, err)) {
+            std::printf("kv: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<float> host1, tier1;
+        if (!basalt::models::step35::forward_step(model.pack(), model.dense(), host_kv1, model.experts().data(), tokens, 1, 0,
+                                                  host1, err) ||
+            !basalt::models::step35::forward_step(model.pack(), model.dense(), tier_kv1, model.experts().data(), tokens, 1, 0,
+                                                  tier1, err, model.tier())) {
+            std::printf("T=1 forward: %s\n", err.c_str());
+            return 1;
+        }
+        const bool same1 = host1.size() == tier1.size() &&
+                           std::memcmp(host1.data(), tier1.data(), host1.size() * sizeof(float)) == 0;
+        std::printf("T=1 host vs tier logits: %s\n", same1 ? "bitwise identical" : "DIFFERENT");
+        basalt::models::step35::kv_free(host_kv1);
+        basalt::models::step35::kv_free(tier_kv1);
+        if (!same1) {
+            std::printf("step35 tier parity: FAILED\n");
+            return 1;
+        }
+    }
     basalt::models::step35::KvCache host_kv, tier_kv;
     if (!basalt::models::step35::kv_alloc(model.pack(), 16, host_kv, err) ||
         !basalt::models::step35::kv_alloc(model.pack(), 16, tier_kv, err)) {
@@ -81,6 +108,9 @@ int main(int argc, char** argv) {
     const bool same = host_logits.size() == tier_logits.size() &&
                       std::memcmp(host_logits.data(), tier_logits.data(), host_logits.size() * sizeof(float)) == 0;
     std::printf("host vs tier logits: %s\n", same ? "bitwise identical" : "DIFFERENT");
+    // T=8 prefill: the tier runs the grouped kernel, the host the per-pair loop - different rounding order, so
+    // tolerance-level agreement (fork-gap order), not bitwise. Top-1 must still match.
+    bool tol_ok = false;
     if (!same && !host_logits.empty() && host_logits.size() == tier_logits.size()) {
         double max_abs = 0.0, squared_error = 0.0, squared_ref = 0.0;
         bool finite = true;
@@ -91,8 +121,14 @@ int main(int argc, char** argv) {
             squared_error += diff * diff;
             squared_ref += ref * ref;
         }
-        std::printf("logit error: finite=%d max abs=%.6g relative RMS=%.6g\n", int(finite), max_abs,
-                    std::sqrt(squared_error / squared_ref));
+        const double rel_rms = std::sqrt(squared_error / squared_ref);
+        const long top_host = (long) (std::max_element(host_logits.begin(), host_logits.end()) - host_logits.begin());
+        const long top_tier = (long) (std::max_element(tier_logits.begin(), tier_logits.end()) - tier_logits.begin());
+        std::printf("logit error: finite=%d max abs=%.6g relative RMS=%.6g top-1 host %ld tier %ld\n", int(finite),
+                    max_abs, rel_rms, top_host, top_tier);
+        tol_ok = finite && rel_rms < 0.1 && top_host == top_tier;
+    } else if (same) {
+        tol_ok = true;
     }
 
     const auto before = model.tier()->stats();
@@ -108,8 +144,10 @@ int main(int argc, char** argv) {
     const auto warm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_start);
     std::printf("second tier forward: %.2f ms\n", warm_ms.count());
     const auto after = model.tier()->stats();
-    const bool same_again = again.size() == host_logits.size() &&
-                            std::memcmp(again.data(), host_logits.data(), again.size() * sizeof(float)) == 0;
+    // The second tier pass must be bitwise the first tier pass: grouped compute does not depend on residency
+    // (hits and misses run the same grouped kernel from the same blobs).
+    const bool same_again = again.size() == tier_logits.size() &&
+                            std::memcmp(again.data(), tier_logits.data(), again.size() * sizeof(float)) == 0;
     std::printf("second tier pass: %s; hits +%llu, misses +%llu, %.2f GiB copied\n",
                 same_again ? "bitwise identical" : "DIFFERENT", (unsigned long long) (after.hits - before.hits),
                 (unsigned long long) (after.misses - before.misses),
@@ -118,7 +156,7 @@ int main(int argc, char** argv) {
     basalt::models::step35::kv_free(host_kv);
     basalt::models::step35::kv_free(tier_kv);
     basalt::models::step35::kv_free(again_kv);
-    const bool ok = same && same_again && after.hits > before.hits;
+    const bool ok = tol_ok && same_again && after.hits > before.hits;
     std::printf("step35 tier parity: %s\n", ok ? "done" : "FAILED");
     return ok ? 0 : 1;
 }
