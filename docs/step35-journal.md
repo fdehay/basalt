@@ -30,6 +30,38 @@ Extra copy streams buy nothing; the copy path is already at the gen3 link rate.
 
 ---
 
+## 2026-12-12 — Decode breakdown, and the layer cut is already optimal
+
+**Changed:** nothing. Measured steady-state decode with `--diag-step35-profile`, split, `--gpu-share 2,1`,
+56 steps after the cold start:
+
+| term | ms/token | share |
+|---|---:|---:|
+| expert copies (`tier_GiB` 0.199 over the measured links) | 21.4 | 57% |
+| kernel launches (336 pairs x 5 x ~5 us) | 8.4 | 22% |
+| residual | 7.8 | 21% |
+| total | 37.6 | |
+
+**Correction:** an earlier note in this session claimed a ~34 ms "pipeline bubble" in decode. That was wrong: it used
+the one-card copy figure against the split link rates. The real unexplained residual is ~8 ms/token.
+
+**The cut was swept and 2:1 is the peak.** The x8 card spends 11.8 ms of copy on 16 MoE layers while the x16 card
+spends 9.6 ms on 26, which suggested moving layers onto the fast link. It does not help: GPU0 loses cache slots as it
+takes more layers, and its miss rate rises faster than the x8 card's falls.
+
+| `--gpu-share` | cut | conv decode | tier (GPU0) |
+|---|---|---:|---|
+| 1,1 (default) | 0-16 / 17-44 | 11.6 tok/s | - |
+| **2,1** | 0-28 / 29-44 | **16.48 tok/s** | 1652 slots |
+| 3,1 | 0-34 / 35-44 | 15.94 tok/s | 1588 slots |
+| 4,1 | 0-37 / 38-44 | 14.34 tok/s | 1556 slots |
+
+**What is left for decode:** 57% is PCIe bytes with the cache already at its hit-rate ceiling and the cut at its
+optimum; 22% is a constant launch cost that needs CUDA graphs (or the grouping that failed); 21% is the host
+round-trip between layers, which the pinned-staging experiment already showed does not respond.
+
+---
+
 ## 2026-12-11 — NUMA placement of the 84 GiB expert buffer: **closed, interleave is best**
 
 `ensure_experts` allocates the expert section as a plain `std::vector`, first-touched by the loading thread, with
