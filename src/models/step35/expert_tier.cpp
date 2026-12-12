@@ -2,6 +2,7 @@
 #include "models/step35/expert_tier.hpp"
 
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
 
@@ -30,6 +31,9 @@ Step35ExpertTier::Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>&
     }
     for (size_t i = 0; i < slots_.size(); ++i) slots_[i].ptr = arena_ + i * (size_t) blob;
     index_.assign((size_t) pack.geo.n_layers * (size_t) pack.geo.n_expert, -1);
+    layer_hits_.assign((size_t) pack.geo.n_layers, 0);
+    layer_misses_.assign((size_t) pack.geo.n_layers, 0);
+    layer_cpu_misses_.assign((size_t) pack.geo.n_layers, 0);
     cpu_uses_.assign((size_t) pack.geo.n_layers * (size_t) pack.geo.n_expert, 0);
     last_miss_.assign((size_t) pack.geo.n_layers * (size_t) pack.geo.n_expert, 0);
     if (cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -48,6 +52,7 @@ Step35ExpertTier::Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>&
 }
 
 Step35ExpertTier::~Step35ExpertTier() {
+    report_layers();
     for (cudaEvent_t event : slot_event_) {
         if (event) cudaEventDestroy(event);
     }
@@ -65,6 +70,25 @@ void Step35ExpertTier::begin_token() {
     }
     if (lfu_ && ++steps_ % 16 == 0) {
         for (Slot& s : slots_) s.uses >>= 1;
+    }
+}
+
+void Step35ExpertTier::report_layers() const {
+    if (layer_hits_.empty()) return;
+    uint64_t hits = 0, misses = 0, cpu = 0;
+    for (uint64_t v : layer_hits_) hits += v;
+    for (uint64_t v : layer_misses_) misses += v;
+    for (uint64_t v : layer_cpu_misses_) cpu += v;
+    if (hits + misses + cpu == 0) return;
+    std::vector<int> resident(layer_hits_.size(), 0);
+    for (size_t l = 0; l < layer_hits_.size(); ++l)
+        for (int e = 0; e < pack_.geo.n_expert; ++e)
+            if (index_[l * (size_t) pack_.geo.n_expert + (size_t) e] >= 0) ++resident[l];
+    for (size_t l = 0; l < layer_hits_.size(); ++l) {
+        basalt::log::info("basalt step35",
+                          "tier layer %zu: hits %llu misses %llu cpu_misses %llu resident %d/%d", l,
+                          (unsigned long long) layer_hits_[l], (unsigned long long) layer_misses_[l],
+                          (unsigned long long) layer_cpu_misses_[l], resident[l], pack_.geo.n_expert);
     }
 }
 
@@ -143,6 +167,7 @@ bool Step35ExpertTier::begin_layer(int layer, const int32_t* ids, int k, const u
             s.last = ++clock_;
             ++s.uses;
             ++stats_.hits;
+            ++layer_hits_[(size_t) layer];
             out[i] = s.ptr;
             out_slot_[(size_t) i] = slot;
             continue;
@@ -198,6 +223,7 @@ int Step35ExpertTier::admit_miss(int layer, int e, const ExpertLayer* el, std::s
     s.uses = 1;
     index_[key] = victim;
     ++stats_.misses;
+    ++layer_misses_[(size_t) layer];
     stats_.bytes_copied += el->blob_bytes;
     return victim;
 }
@@ -236,6 +262,7 @@ bool Step35ExpertTier::begin_layer_cpu(int layer, const int32_t* ids, int k, con
             s.last = ++clock_;
             ++s.uses;
             ++stats_.hits;
+            ++layer_hits_[(size_t) layer];
             out[i] = s.ptr;
             out_slot_[(size_t) i] = slot;
             is_cpu[i] = 0;
@@ -243,6 +270,7 @@ bool Step35ExpertTier::begin_layer_cpu(int layer, const int32_t* ids, int k, con
             out[i] = nullptr;
             is_cpu[i] = 1;
             ++stats_.cpu_misses;
+            ++layer_cpu_misses_[(size_t) layer];
         }
     }
     return true;

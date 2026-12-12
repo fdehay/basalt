@@ -58,6 +58,10 @@ public:
     /// The layer's experts are computed: their slots may be reused.
     void end_layer();
 
+    /// One-line-per-layer residency/lookup table (hits, misses, CPU misses, resident slots), for the floors design
+    /// (F0): logged once per tier lifetime. Resident counts are scanned from index_ at call time.
+    void report_layers() const;
+
 private:
     struct Slot {
         int layer = -1;
@@ -82,6 +86,7 @@ private:
     std::vector<Slot> slots_;
     std::vector<int> out_slot_; ///< begin_layer's outputs -> slot, for wait_expert
     std::vector<int> index_;   ///< layer * n_expert + expert -> slot, -1 when not resident
+    std::vector<uint64_t> layer_hits_, layer_misses_, layer_cpu_misses_;  ///< [layer] lookups by outcome (F0 stats)
     uint64_t clock_ = 0;
     uint64_t steps_ = 0;
     uint64_t token_ = 0;              ///< forwards begun (== tokens at decode, where the CPU path runs)
