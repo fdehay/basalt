@@ -72,6 +72,24 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-12 — Chunk raise C1: arena scaling + cap 2048: **pp16384 64.75 → 103.32 tok/s (+60%)** (branch `step35-chunk-raise`)
+
+**Changed:** `kStep35MaxStep` 512 → 2048; `arena_bytes_for(rows, pack)` computes one layer's peak live set from the
+pack geometry (SWA worst-case heads + grouped MoE buffers incl. `y_entries` and scratch, +15% headroom, 320 MiB
+floor) instead of returning 320 MiB flat. Chunk default stays 8; 2048 is env-reached for now. New
+`step35_longprompt_parity_test`: 4096-token prompt, one session, checksum print (single-session driver because the
+session test holds too many live sessions for 1 GB workspaces).
+
+**Parity:** chunk-size invariance **bitwise** — longprompt checksum identical at chunk 512 and 2048
+(sum=24539.6250004694, argmax=255). Session/tier parity unchanged (tier test's grouped gates still pass).
+
+**Bench** (split `--gpu-share 2,1`, grouped, pp16384): chunk 512 **64.75** → chunk 2048 **103.32 tok/s**.
+Tier slots 1567/1848 → 1459/1740 (−108/card, −7%, as predicted); per-layer misses collapse (layer 28:
+6444 → 2191, −66%) — fewer chunks re-touching the same ~200-distinct working set. Design:
+`design/step35-chunk-raise-design.md`. Next: C2 MoE T-batching for 4096/8192.
+
+---
+
 ## 2026-12-12 — Tier floors A/B: **no gain** (branch `step35-cpu-pool`, opt-in)
 
 **Changed:** `BASALT_STEP35_TIER_FLOOR=N` makes `admit_miss` prefer victims from layers holding more than N slots

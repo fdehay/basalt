@@ -28,11 +28,24 @@ int chunk_rows() {
     return rows;
 }
 
-/// The scratch one card needs for a step of `rows`. Attention is grouped, so a wide step's scratch is its
-/// projections alone (about 110 MiB at 512 rows) and the arena stays the size it was at 8 rows.
-size_t arena_bytes_for(int rows) {
-    (void) rows;
-    return size_t(320) << 20;
+/// The scratch one card needs for a step of `rows`: one layer's peak live buffer set (attention projections +
+/// MoE grouped buffers coexist inside a layer; `x` persists across layers), from the pack geometry with SWA
+/// worst-case heads, plus 15% headroom. At 512 rows this is ~290 MB (the historical 320 MiB floor); at 2048 it
+/// is ~1 GB. The workspace is reserved before the tier sizes itself, so a bigger arena directly costs tier slots
+/// (measured in the chunk-raise A/B, design/step35-chunk-raise-design.md).
+size_t arena_bytes_for(int rows, const Pack& p) {
+    const int64_t T = rows, D = p.geo.n_embd, hd = p.geo.head_dim;
+    const int64_t qdim = 96ll * hd;  // SWA layers have the most query heads
+    const int64_t kvdim = 8ll * hd;
+    const auto f = [&](int64_t n) { return (size_t) (T * n * 4); };  // fp32 rows
+    const auto q8 = [&](int64_t cols) { return (size_t) (T * (cols / 32) * 36); };  // Q8_1 rows
+    const int64_t FF = p.geo.n_ff_exp, K = p.geo.n_used;
+    size_t attn = f(D) + f(D) + 3 * f(qdim) + 2 * f(kvdim) + f(D) + q8(D) + q8(qdim) + f(96);
+    size_t moe = f(288) + 2 * f(FF) + q8(FF) + 2 * f(D) + f(FF) + (size_t) (T * K * D * 4) +
+                 (size_t) (T * K * FF * 4 * 2) + q8(FF);  // grouped y_entries + acc/probs scratch
+    size_t peak = f(D) + attn + moe;  // x persists over the whole forward
+    size_t bytes = peak + peak / 7;   // ~15% headroom
+    return std::max(bytes, size_t(320) << 20);
 }
 
 }  // namespace
@@ -82,7 +95,7 @@ bool StepSession::ensure_scratch(std::string& err) {
     // The arena is small enough to be allocated lazily, as before, so the expert tier still sizes itself from all of
     // free VRAM. Reserving it up front is only needed if a step's scratch would not fit in what the tier leaves.
     if (chunk_rows() <= 8) return true;
-    const size_t bytes = arena_bytes_for(chunk_rows());
+    const size_t bytes = arena_bytes_for(chunk_rows(), model_.pack());
     std::vector<int> devices;
     for (int d : layer_devices_)
         if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
