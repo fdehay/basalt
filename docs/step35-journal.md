@@ -72,6 +72,18 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-12 — Q4_K_S bake-off (Q8.1): **quality decisive win, speed small loss**
+
+Converted official Q4_K_S (112 GiB pack, `--verify` OK, 754 tensors). Quality gate (20-chunk wikitext KLD vs
+BF16 base, decode path): PPL ratio **1.050** (Q3_K_M: 1.217), KLD mean **0.062** (0.229), top-1 **95.2%**
+(87.1%) — Q4_K experts recover most of the BF16 gap. Speed (split `--gpu-share 2,1`): conv decode with CPU pool +
+promotion **24.91** tok/s (Q3_K_M: 32.38/32.00) and pp16384 chunk-2048 **99.62** (103.32) — Q4_K blobs are
+larger (8.85 vs 7.45 MB) so the tier holds fewer slots and misses more, outweighing the faster per-expert CPU
+math (674 vs 770 us). Verdict: offer both — Q3_K_M as the speed pack, Q4_K_S as the quality pack (Q8.4 ladder).
+UD-Q4_K_XL (Q8.2) may add quality at similar speed; UD-Q2_K_XL gate (Q8.3) still pending.
+
+---
+
 ## 2026-12-12 — Chunk raise C1: arena scaling + cap 2048: **pp16384 64.75 → 103.32 tok/s (+60%)** (branch `step35-chunk-raise`)
 
 **Changed:** `kStep35MaxStep` 512 → 2048; `arena_bytes_for(rows, pack)` computes one layer's peak live set from the
