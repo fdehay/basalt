@@ -22,6 +22,7 @@ public:
         uint64_t hits = 0;          ///< lookups served from a VRAM slot
         uint64_t misses = 0;        ///< lookups that copied the blob from host RAM
         uint64_t cpu_misses = 0;    ///< lookups left for the CPU pool (no copy on the critical path)
+        uint64_t deferred = 0;      ///< CPU misses the promotion policy left out of the tier (no copy at all)
         uint64_t bytes_copied = 0;  ///< host -> VRAM bytes
     };
 
@@ -47,7 +48,9 @@ public:
     bool begin_layer_cpu(int layer, const int32_t* ids, int k, const uint8_t** out, uint8_t* is_cpu, void* stream,
                          std::string& err);
     /// After the CPU pool computed a layer's misses (and end_layer unpinned the slots): copy those blobs into the
-    /// tier on the copy stream, so a later token may hit them. Misses that are already resident are skipped.
+    /// tier on the copy stream, so a later token may hit them. Misses that are already resident are skipped. With
+    /// BASALT_STEP35_PROMOTE=1, only a miss that earned a slot (12 CPU uses, halved every 128 tokens, or a repeat
+    /// miss within 64 tokens) is copied; the rest stays CPU-only and evicts nothing.
     bool admit_cpu(int layer, const int32_t* ids, int k, const uint8_t* is_cpu, void* stream, std::string& err);
     /// Makes the compute stream wait until output `i` of the last begin_layer has landed. Copies for later outputs
     /// continue on the tier's own stream while the caller computes this one.
@@ -81,6 +84,10 @@ private:
     std::vector<int> index_;   ///< layer * n_expert + expert -> slot, -1 when not resident
     uint64_t clock_ = 0;
     uint64_t steps_ = 0;
+    uint64_t token_ = 0;              ///< forwards begun (== tokens at decode, where the CPU path runs)
+    bool promote_ = false;            ///< BASALT_STEP35_PROMOTE: admit CPU misses only after they earn a slot
+    std::vector<uint16_t> cpu_uses_;  ///< [layer * n_expert + expert] CPU uses since the last earn (promotion)
+    std::vector<uint64_t> last_miss_; ///< [layer * n_expert + expert] token + 1 of the previous miss (0 = never)
     bool lfu_ = true;          ///< frequency-with-aging replacement instead of LRU
     bool ok_ = false;
     Stats stats_;

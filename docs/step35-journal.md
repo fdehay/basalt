@@ -30,6 +30,41 @@ Extra copy streams buy nothing; the copy path is already at the gen3 link rate.
 
 ---
 
+## 2026-12-12 — Tier-size sweep, and promotion: **+15% on conv decode** (branch `step35-cpu-pool`, opt-in)
+
+**Changed (measurement):** tier size sweep with the CPU pool on (12 workers, split `--gpu-share 2,1`, cut layers
+0-28 / 29-44, conv decode 1200 tokens, seed 1):
+
+| `BASALT_STEP35_TIER_PCT` | tok/s |
+|---:|---:|
+| 80 | 26.10 |
+| 90 | 27.36 |
+| **95 (default)** | **27.90** (28.30 on the earlier run, spread ~1.4%) |
+| 98 | OOM: `step35 workspace: out of memory` (the lazy arena after the tier, as before) |
+
+Larger tier is monotonically better and 95% stays. Admission thrash, not tier size, was the remaining lever.
+
+**Changed (code):** `BASALT_STEP35_PROMOTE=1` gates `admit_cpu` on `core::policy` (`tier_policy.hpp`): a CPU miss is
+copied into the tier only after 12 CPU uses (halved every 128 tokens) or a repeat miss within 64 tokens; otherwise it
+stays CPU-only — no copy, no eviction. Victims unchanged. Default off (admit-everything, as before). The counts live in
+the tier (`cpu_uses_`, `last_miss_`, per layer*expert); `begin_token` is the token clock (exact at decode, where the
+CPU path runs). GPU-path (`begin_layer`) admissions are untouched.
+
+Baseline for the A/B (pool 12, PCT 95): promote off 27.90/28.30 tok/s. Promote on: **32.38, 32.00 tok/s** (repeat
+spread 1.2%) — **+15%**, cumulative decode 16.42 → 32.2 tok/s (**1.96x** the original copy path). One-hit wonders were
+evicting hot experts; not admitting them wins both PCIe bytes and hit rates.
+
+**Validation:** session parity with promote on (`BASALT_STEP35_TIER_PCT=80 BASALT_STEP35_CPU_POOL=12
+BASALT_STEP35_PROMOTE=1`): prefill vs fork unchanged (T>1 untouched); decode vs full recompute `max abs 4.15e-01`,
+`rel RMS 3.6e-02` (promote off was 0.218/0.019 — promotion leaves more experts to the CPU, so more Q8_K rounding is in
+the mix; still the same order as the GPU-vs-fork gap 0.897/0.058) with top-1 still 16. Ring comparisons stay
+tolerance-level as before. Tier/MoE/split parity bitwise with promote off (the tier refactor is unchanged).
+
+**Not done:** per-layer residency floors, shipped profiles + prompt seeding, T>1 prefill CPU dispatch, grouped prefill
+experts, making pool+promote the default (needs the long-context runs that are currently postponed).
+
+---
+
 ## 2026-12-12 — CPU pool computes tier misses: **1.72x on conv decode** (branch `step35-cpu-pool`, opt-in)
 
 **Changed:** tier misses at T=1 (decode) no longer cross PCIe on the critical path. `Step35ExpertTier::begin_layer_cpu`

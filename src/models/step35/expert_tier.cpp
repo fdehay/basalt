@@ -1,6 +1,8 @@
 // src/models/step35/expert_tier.cpp - the Step-3.7-Flash expert tier: host RAM backing, a VRAM LRU cache.
 #include "models/step35/expert_tier.hpp"
 
+#include "basalt/core/tier_policy.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -11,6 +13,7 @@ namespace basalt::models::step35 {
 Step35ExpertTier::Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>& host, int slots, std::string& err)
     : pack_(pack), host_(host) {
     if (const char* p = std::getenv("BASALT_STEP35_TIER_LFU")) lfu_ = std::atoi(p) != 0;
+    if (const char* p = std::getenv("BASALT_STEP35_PROMOTE")) promote_ = std::atoi(p) != 0;
     cudaGetDevice(&device_);
     uint64_t blob = 0;
     for (const ExpertLayer& e : pack.experts) blob = std::max(blob, e.blob_bytes);
@@ -27,6 +30,8 @@ Step35ExpertTier::Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>&
     }
     for (size_t i = 0; i < slots_.size(); ++i) slots_[i].ptr = arena_ + i * (size_t) blob;
     index_.assign((size_t) pack.geo.n_layers * (size_t) pack.geo.n_expert, -1);
+    cpu_uses_.assign((size_t) pack.geo.n_layers * (size_t) pack.geo.n_expert, 0);
+    last_miss_.assign((size_t) pack.geo.n_layers * (size_t) pack.geo.n_expert, 0);
     if (cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&sync_event_, cudaEventDisableTiming) != cudaSuccess) {
         err = "step35 tier: cannot create the copy stream";
@@ -54,6 +59,10 @@ Step35ExpertTier::~Step35ExpertTier() {
 void Step35ExpertTier::begin_token() {
     for (Slot& s : slots_) s.pinned = false;
     ++clock_;
+    ++token_;
+    if (promote_ && token_ % core::policy::kUseHalfLife == 0) {
+        for (uint16_t& u : cpu_uses_) u >>= 1;
+    }
     if (lfu_ && ++steps_ % 16 == 0) {
         for (Slot& s : slots_) s.uses >>= 1;
     }
@@ -266,6 +275,15 @@ bool Step35ExpertTier::admit_cpu(int layer, const int32_t* ids, int k, const uin
         const int e = ids[i];
         const size_t key = (size_t) layer * (size_t) pack_.geo.n_expert + (size_t) e;
         if (index_[key] >= 0) continue;  // admitted by an earlier entry of this layer, or already resident
+        if (promote_) {
+            const bool earn = core::policy::count_use(cpu_uses_[key]);
+            const uint64_t last = last_miss_[key];
+            last_miss_[key] = token_ + 1;
+            if (!earn && !core::policy::repeat_miss(last, token_, core::policy::kPromoteWindow)) {
+                ++stats_.deferred;  // stays CPU-only: no copy, no eviction
+                continue;
+            }
+        }
         if (admit_miss(layer, e, el, err) < 0) return false;
     }
     return true;
