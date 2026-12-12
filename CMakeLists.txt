@@ -2847,7 +2847,7 @@ set_tests_properties(step35_prefix_parity_test PROPERTIES SKIP_RETURN_CODE 77 TI
 # Step-3.7-Flash's per-head attention gate against a double-precision reference
 add_executable(step35_ops_parity_test tests/models/step35/ops_parity_test.cpp src/models/step35/kernels/ops.cu)
 target_include_directories(step35_ops_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(step35_ops_parity_test PRIVATE ${_gpu_runtime_target} warnings)
+target_link_libraries(step35_ops_parity_test PRIVATE kernels ${_gpu_runtime_target} warnings)
 basalt_gpu_test(NAME step35_ops_parity_test COMMAND step35_ops_parity_test)
 set_tests_properties(step35_ops_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 

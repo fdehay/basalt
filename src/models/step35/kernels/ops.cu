@@ -26,6 +26,22 @@ __global__ void swiglu_postclamp_kernel(const float* g, const float* u, float li
     h[i] = act * fminf(fmaxf(u[i], -limit), limit);
 }
 
+__global__ void moe_combine_kernel(const float* y, const float* weights, float* out, int T, int K, int D) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t) T * D;
+    if (i >= total) return;
+    const int t = (int) (i / D);
+    const int d = (int) (i % D);
+    float acc = 0.0f;
+    for (int kk = 0; kk < K; ++kk) {
+        const size_t e = (size_t) t * K + kk;
+        // rn mul then rn add, matching add_scaled_kernel's FMUL+FADD (not FFMA): bitwise equal, see ops parity.
+        const float prod = __fmul_rn(y[e * (size_t) D + d], weights[e]);
+        acc = __fadd_rn(acc, prod);
+    }
+    out[i] = acc;
+}
+
 }  // namespace
 
 void head_gate_scale(float* out, const float* gate, int tokens, int n_head, int head_dim, void* stream) {
@@ -37,6 +53,12 @@ void head_gate_scale(float* out, const float* gate, int tokens, int n_head, int 
 void swiglu_postclamp(const float* g, const float* u, float limit, float* h, int64_t n, void* stream) {
     const int blocks = (int) ((n + 255) / 256);
     swiglu_postclamp_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(g, u, limit, h, n);
+}
+
+void moe_combine(const float* y, const float* weights, float* out, int T, int K, int D, void* stream) {
+    const int64_t total = (int64_t) T * D;
+    const int blocks = (int) ((total + 255) / 256);
+    moe_combine_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(y, weights, out, T, K, D);
 }
 
 }  // namespace basalt::models::step35::kernels

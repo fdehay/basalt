@@ -1,5 +1,7 @@
 // tests/models/step35/ops_parity_test.cpp - the Step-3.7-Flash glue kernels against a double-precision reference.
+// moe_combine is checked bitwise against the forward's per-entry add_scaled loop (the grouped-prefill gate).
 // Exit 77 without a GPU.
+#include "basalt/kernels/dense_ops.hpp"
 #include "models/step35/kernels/ops.hpp"
 
 #include <cuda_runtime.h>
@@ -73,7 +75,41 @@ int main() {
     cudaFree(d_g);
     cudaFree(d_u);
     cudaFree(d_h);
-    if (worst > 1e-6 || clamp_worst > 1e-5) {
+    // moe_combine vs the forward's per-entry add_scaled loop, bitwise, at Step-3.7 shapes (T=1, 5, 64)
+    double combine_worst = 0.0;
+    size_t combine_differ = 0;
+    for (int TC : {1, 5, 64}) {
+        const int TK = 8, TD = 4096;
+        std::vector<float> y((size_t) TC * TK * TD), w((size_t) TC * TK), comb((size_t) TC * TD), seq((size_t) TC * TD, 0.f);
+        for (float& v : y) v = 2.0f * U(g);
+        for (float& v : w) v = U(g);
+        float *d_y = nullptr, *d_w = nullptr, *d_comb = nullptr, *d_seq = nullptr;
+        if (cudaMalloc(&d_y, y.size() * 4) != cudaSuccess || cudaMalloc(&d_w, w.size() * 4) != cudaSuccess ||
+            cudaMalloc(&d_comb, comb.size() * 4) != cudaSuccess || cudaMalloc(&d_seq, seq.size() * 4) != cudaSuccess)
+            return 1;
+        cudaMemcpy(d_y, y.data(), y.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice);
+        basalt::models::step35::kernels::moe_combine(d_y, d_w, d_comb, TC, TK, TD, nullptr);
+        cudaMemset(d_seq, 0, seq.size() * 4);
+        for (int e = 0; e < TC * TK; ++e) {
+            const int t = e / TK;
+            basalt::kernels::add_scaled(d_seq + (size_t) t * TD, d_y + (size_t) e * TD, d_w + e, TD, nullptr);
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) return 1;
+        cudaMemcpy(comb.data(), d_comb, comb.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(seq.data(), d_seq, seq.size() * 4, cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < comb.size(); ++i) {
+            combine_worst = std::fmax(combine_worst, std::fabs((double) comb[i] - seq[i]));
+            combine_differ += std::memcmp(&comb[i], &seq[i], 4) != 0;
+        }
+        cudaFree(d_y);
+        cudaFree(d_w);
+        cudaFree(d_comb);
+        cudaFree(d_seq);
+    }
+    std::printf("moe_combine vs per-entry add_scaled: max abs %.3e, %zu values differ in any bit\n", combine_worst,
+                combine_differ);
+    if (worst > 1e-6 || clamp_worst > 1e-5 || combine_differ > 0) {
         std::printf("step35 ops parity: FAILED\n");
         return 1;
     }
