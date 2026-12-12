@@ -284,6 +284,36 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
     Prof prof;
     prof.T = T;
     prof.layers = n_layers;
+    // Pinned host buffers for the router ids and the grouped-prefill tables: pageable cudaMemcpyAsync stages
+    // through a shared buffer and serializes against GPU work (the prefill host bottleneck); pinned copies are
+    // truly async. Sized for the max step; reused across layers (the per-layer ids sync orders reuse safely).
+    struct PinnedBuf {
+        void* p = nullptr;
+        ~PinnedBuf() {
+            if (p) cudaFreeHost(p);
+        }
+    };
+    PinnedBuf pinned_ids, pinned_grp_ptr, pinned_grp_start, pinned_ent_tok, pinned_ent_dst;
+    {
+        const size_t max_entries = (size_t) kStep35MaxStep * K;
+        const struct {
+            PinnedBuf* b;
+            size_t bytes;
+            const char* what;
+        } bufs[] = {{&pinned_ids, max_entries * sizeof(int32_t), "pinned ids"},
+                    {&pinned_grp_ptr, (size_t) NE * 8, "pinned grp ptr"},
+                    {&pinned_grp_start, (size_t) (NE + 1) * 4, "pinned grp start"},
+                    {&pinned_ent_tok, max_entries * 4, "pinned ent tok"},
+                    {&pinned_ent_dst, max_entries * 4, "pinned ent dst"}};
+        for (const auto& b : bufs) {
+            if (cudaHostAlloc(&b.b->p, b.bytes, cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = std::string("step35 forward: cannot allocate ") + b.what;
+                return false;
+            }
+        }
+    }
+    int32_t* host_ids_ptr = (int32_t*) pinned_ids.p;
     try {
         int cur = dev_of(0);
         if (!ck(cudaSetDevice(cur), "device", err)) return false;
@@ -564,11 +594,11 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             ra.gate = basalt::kernels::RouterGate::Sigmoid;
             basalt::kernels::router((const float*) xn.p, (const float*) router_w->ptr, (const float*) router_b->ptr, T, ra,
                                     (float*) logits_d.p, (int32_t*) ids_d.p, (float*) weights_d.p, st);
-            std::vector<int32_t> host_ids((size_t) T * K);
-            if (!ck(cudaMemcpyAsync(host_ids.data(), ids_d.p, host_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost,
+            if (!ck(cudaMemcpyAsync(host_ids_ptr, ids_d.p, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost,
                                     st),
                     "ids", err))
                 return false;
+            if (!ck(cudaStreamSynchronize(st), "ids sync", err)) return false;
 
             quantize_rows((const float*) xn.p, xq.p, D, T, st);
             mmvq_rows(sg->type, sg->ptr, xq.p, (float*) sgate.p, D, FF, T, st);
@@ -616,7 +646,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                     const auto tier_stats0 = tier_l->stats();
                     const auto prof_tier0 = ProfClock::now();
                     const bool tier_ok =
-                        tier_l->begin_layer_cpu(l, host_ids.data(), T * K, tier_blobs.data(), tier_is_cpu.data(), st, err);
+                        tier_l->begin_layer_cpu(l, host_ids_ptr, T * K, tier_blobs.data(), tier_is_cpu.data(), st, err);
                     if (prof.on) {
                         prof_tier_ms = prof_ms(prof_tier0, ProfClock::now());
                         prof.tier += prof_tier_ms;
@@ -635,7 +665,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                     int mi = 0;
                     for (int i = 0; i < T * K; ++i) {
                         if (!tier_is_cpu[(size_t) i]) continue;
-                        const int e = host_ids[(size_t) i];
+                        const int e = host_ids_ptr[i];
                         basalt::kernels::cpu::ExpertJobMulti job;
                         job.blob = es.host + el->offset + (size_t) e * el->blob_bytes;
                         job.nt = 1;
@@ -653,7 +683,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 tier_blobs.resize((size_t) T * K);
                 const auto tier_stats0 = tier_l->stats();
                 const auto prof_tier0 = ProfClock::now();
-                const bool tier_ok = tier_l->begin_layer(l, host_ids.data(), T * K, tier_blobs.data(), st, err);
+                const bool tier_ok = tier_l->begin_layer(l, host_ids_ptr, T * K, tier_blobs.data(), st, err);
                 if (prof.on) {
                     prof_tier_ms = prof_ms(prof_tier0, ProfClock::now());
                     prof.tier += prof_tier_ms;
@@ -687,42 +717,39 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 const int n_entries = T * K;
                 std::vector<int> group_of((size_t) NE, -1);
                 std::vector<int> uniq;
+                std::vector<int> first_entry;  // per group: first entry index (for wait_expert)
                 for (int i = 0; i < n_entries; ++i) {
-                    const int e = host_ids[(size_t) i];
+                    const int e = host_ids_ptr[(size_t) i];
                     if (group_of[(size_t) e] < 0) {
                         group_of[(size_t) e] = (int) uniq.size();
                         uniq.push_back(e);
+                        first_entry.push_back(i);
                     }
                 }
                 const int n_groups = (int) uniq.size();
-                std::vector<unsigned long long> grp_ptr((size_t) n_groups);
-                std::vector<int32_t> grp_start((size_t) n_groups + 1, 0), ent_tok((size_t) n_entries), ent_dst((size_t) n_entries);
-                for (int i = 0; i < n_entries; ++i) {
-                    const int g = group_of[(size_t) host_ids[(size_t) i]];
-                    grp_ptr[(size_t) g] = (unsigned long long) tier_blobs[(size_t) i];
-                }
-                // grp_start[g] = first entry of group g in ent order; entries are appended group by group below.
-                // Rebuild in group order: ent_* arrays are indexed by grouped position, ent_dst maps back.
+                unsigned long long* grp_ptr = (unsigned long long*) pinned_grp_ptr.p;
+                int32_t* grp_start = (int32_t*) pinned_grp_start.p;
+                int32_t* ent_tok = (int32_t*) pinned_ent_tok.p;
+                int32_t* ent_dst = (int32_t*) pinned_ent_dst.p;
+                for (int g = 0; g < n_groups; ++g) grp_start[g] = 0;
                 {
                     std::vector<int> cursor((size_t) n_groups, 0);
-                    std::vector<int32_t> g_tok((size_t) n_entries), g_dst((size_t) n_entries);
                     std::vector<int> cnt((size_t) n_groups, 0);
-                    for (int i = 0; i < n_entries; ++i) cnt[(size_t) group_of[(size_t) host_ids[(size_t) i]]]++;
+                    for (int i = 0; i < n_entries; ++i) cnt[(size_t) group_of[(size_t) host_ids_ptr[(size_t) i]]]++;
                     int running = 0;
                     for (int g = 0; g < n_groups; ++g) {
-                        grp_start[(size_t) g] = running;
+                        grp_start[g] = running;
                         cursor[(size_t) g] = running;
+                        grp_ptr[g] = (unsigned long long) tier_blobs[(size_t) first_entry[(size_t) g]];
                         running += cnt[(size_t) g];
                     }
-                    grp_start[(size_t) n_groups] = running;
+                    grp_start[n_groups] = running;
                     for (int i = 0; i < n_entries; ++i) {
-                        const int g = group_of[(size_t) host_ids[(size_t) i]];
+                        const int g = group_of[(size_t) host_ids_ptr[(size_t) i]];
                         const int pos = cursor[(size_t) g]++;
-                        g_tok[(size_t) pos] = i / K;
-                        g_dst[(size_t) pos] = i;
+                        ent_tok[pos] = i / K;
+                        ent_dst[pos] = i;
                     }
-                    ent_tok = std::move(g_tok);
-                    ent_dst = std::move(g_dst);
                 }
                 Dev grp_ptr_d, grp_start_d, ngroups_d, ent_tok_d, ent_dst_d, y_entries, scratch_d;
                 int ngroups_host = n_groups;
@@ -734,13 +761,14 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                     !alloc(y_entries, (size_t) n_entries * D * sizeof(float), "grouped out", err) ||
                     !alloc(scratch_d, grp_scratch, "grouped scratch", err))
                     return false;
-                if (!ck(cudaMemcpyAsync(grp_ptr_d.p, grp_ptr.data(), grp_ptr.size() * 8, cudaMemcpyHostToDevice, st), "grp ptr copy", err) ||
-                    !ck(cudaMemcpyAsync(grp_start_d.p, grp_start.data(), grp_start.size() * 4, cudaMemcpyHostToDevice, st), "grp start copy", err) ||
+                if (!ck(cudaMemcpyAsync(grp_ptr_d.p, grp_ptr, (size_t) n_groups * 8, cudaMemcpyHostToDevice, st), "grp ptr copy", err) ||
+                    !ck(cudaMemcpyAsync(grp_start_d.p, grp_start, (size_t) (n_groups + 1) * 4, cudaMemcpyHostToDevice, st), "grp start copy", err) ||
                     !ck(cudaMemcpyAsync(ngroups_d.p, &ngroups_host, 4, cudaMemcpyHostToDevice, st), "grp n copy", err) ||
-                    !ck(cudaMemcpyAsync(ent_tok_d.p, ent_tok.data(), ent_tok.size() * 4, cudaMemcpyHostToDevice, st), "ent tok copy", err) ||
-                    !ck(cudaMemcpyAsync(ent_dst_d.p, ent_dst.data(), ent_dst.size() * 4, cudaMemcpyHostToDevice, st), "ent dst copy", err))
+                    !ck(cudaMemcpyAsync(ent_tok_d.p, ent_tok, (size_t) n_entries * 4, cudaMemcpyHostToDevice, st), "ent tok copy", err) ||
+                    !ck(cudaMemcpyAsync(ent_dst_d.p, ent_dst, (size_t) n_entries * 4, cudaMemcpyHostToDevice, st), "ent dst copy", err))
                     return false;
-                for (int i = 0; i < n_entries; ++i) tier_l->wait_expert(i, st);
+                // One wait per distinct expert (all its entries share the slot), not per entry.
+                for (int g = 0; g < n_groups; ++g) tier_l->wait_expert(first_entry[(size_t) g], st);
                 if (clamp_exp > 0.0f) {
                     basalt::kernels::native_expert_grouped_clamped(grp_layout, clamp_exp, (const unsigned long long*) grp_ptr_d.p,
                                                                    (const int32_t*) grp_start_d.p, (const int32_t*) ngroups_d.p,
@@ -766,7 +794,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                         if (prof.on) ++prof.experts;  // computed on the CPU pool, merged below
                         continue;
                     }
-                    const int e = host_ids[(size_t) t * K + kk];
+                    const int e = host_ids_ptr[(size_t) t * K + kk];
                     const uint8_t* blob = nullptr;
                     if (tier_l) {
                         blob = tier_blobs[(size_t) t * K + kk];
@@ -821,7 +849,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             if (tier_l) {
                 tier_l->end_layer();
                 if (use_cpu && !tier_is_cpu.empty() &&
-                    !tier_l->admit_cpu(l, host_ids.data(), T * K, tier_is_cpu.data(), st, err))
+                    !tier_l->admit_cpu(l, host_ids_ptr, T * K, tier_is_cpu.data(), st, err))
                     return false;
             }
             if (prefix) {

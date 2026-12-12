@@ -72,6 +72,24 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-12 — Prefill host fixes (pinned buffers, per-expert waits): **no measurable gain, keep anyway**
+
+**Changed:** router ids + grouped tables now live in pinned host buffers (`cudaHostAlloc` portable, reused per
+forward) instead of pageable vectors, and `wait_expert` is called once per distinct expert (~288/layer) instead of
+per entry (4096/layer). Housekeeping for the copy-gating analysis below; numerics unchanged (session parity
+identical to grouped: prefill vs fork 0.903/0.058, chunked bitwise).
+
+**Profile (pp16384 grouped, T=512 forwards):** `total 7.4s`, host `moe_host 6.9s` (93%), GPU expert 0.34s.
+Launch cost measured in isolation (12.5 us/enqueue) rules out launch overhead (~170 ms/forward). The host wall is
+**copy-gating**: each layer's ~146 distinct misses (~1 GB) must land on its card's link before the grouped kernel
+starts (~50 ms/layer serialized across sequential layers ≈ 4.6 s/forward warm; cold chunks 9787 misses/68 GiB).
+Both links cannot parallelize across sequential layers, so aggregate PCIe bandwidth is not the relevant figure.
+Bench after the fixes: pp512 43.87, pp16384 64.82 tok/s — unchanged. Conclusion: prefill needs **fewer misses**
+(hit rate), not less sync plumbing. Next levers: per-layer residency floors + shipped profiles/prompt seeding
+(preload the experts the prompt will touch), then chunk raise.
+
+---
+
 ## 2026-12-12 — Grouped expert prefill: **+5%**, CPU prefill tried and abandoned (branch `step35-cpu-pool`)
 
 **Changed:** prefill (T>1) computes tier experts in per-expert groups through `native_expert_grouped[_clamped]`
