@@ -21,6 +21,7 @@ public:
     struct Stats {
         uint64_t hits = 0;          ///< lookups served from a VRAM slot
         uint64_t misses = 0;        ///< lookups that copied the blob from host RAM
+        uint64_t cpu_misses = 0;    ///< lookups left for the CPU pool (no copy on the critical path)
         uint64_t bytes_copied = 0;  ///< host -> VRAM bytes
     };
 
@@ -41,6 +42,13 @@ public:
     /// Makes `ids[0..k)` of `layer` resident and returns their device blobs in `out` (k <= 64). The pointers stay valid
     /// until the next begin_layer/begin_token. False with `err` when a slot cannot be found or a copy fails.
     bool begin_layer(int layer, const int32_t* ids, int k, const uint8_t** out, void* stream, std::string& err);
+    /// Like begin_layer, but a miss is flagged in `is_cpu` (1) instead of copied: the caller computes it on the CPU
+    /// pool while the GPU computes the hits. `out` is null for a miss. No slot is evicted or filled here.
+    bool begin_layer_cpu(int layer, const int32_t* ids, int k, const uint8_t** out, uint8_t* is_cpu, void* stream,
+                         std::string& err);
+    /// After the CPU pool computed a layer's misses (and end_layer unpinned the slots): copy those blobs into the
+    /// tier on the copy stream, so a later token may hit them. Misses that are already resident are skipped.
+    bool admit_cpu(int layer, const int32_t* ids, int k, const uint8_t* is_cpu, void* stream, std::string& err);
     /// Makes the compute stream wait until output `i` of the last begin_layer has landed. Copies for later outputs
     /// continue on the tier's own stream while the caller computes this one.
     void wait_expert(int i, void* stream);
@@ -56,6 +64,10 @@ private:
         bool pinned = false;
         uint8_t* ptr = nullptr;
     };
+
+    /// Evict one slot and copy expert `e` of `layer` into it. Shared by begin_layer (critical path) and admit_cpu
+    /// (after CPU compute). Returns the slot, or -1 with `err` when no slot can be freed or the copy fails.
+    int admit_miss(int layer, int e, const ExpertLayer* el, std::string& err);
 
     const Pack& pack_;
     const std::vector<uint8_t>& host_;

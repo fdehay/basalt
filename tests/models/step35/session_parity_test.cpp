@@ -149,8 +149,14 @@ int main(int argc, char** argv) {
     c2.tokens = toks.data() + 2;
     c2.n_tokens = T - 2;
     c2.pos = 2;
-    if (!chunked.prefill_chunk(c1).ok() || !chunked.prefill_chunk(c2).ok()) {
-        std::printf("chunked prefill failed\n");
+    const auto rc1 = chunked.prefill_chunk(c1);
+    if (!rc1.ok()) {
+        std::printf("chunked prefill c1 failed: %s\n", rc1.message.c_str());
+        return 1;
+    }
+    const auto rc2 = chunked.prefill_chunk(c2);
+    if (!rc2.ok()) {
+        std::printf("chunked prefill c2 failed: %s\n", rc2.message.c_str());
         return 1;
     }
     std::vector<float> two((size_t) vocab);

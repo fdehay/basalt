@@ -127,6 +127,14 @@ bool StepModel::ensure_experts(std::string& err) {
 
 bool StepModel::ensure_tier(std::string& err) {
     if (!ensure_experts(err)) return false;
+    if (!cpu_pool_) {
+        int workers = 0;
+        if (const char* e = std::getenv("BASALT_STEP35_CPU_POOL")) workers = std::atoi(e);
+        if (workers > 0) {
+            cpu_pool_ = std::make_unique<basalt::kernels::cpu::ExpertPool>(workers);
+            basalt::log::info("basalt step35", "CPU expert pool: %d workers (misses computed on the CPU)", workers);
+        }
+    }
     std::vector<int> devices;
     for (int l = 0; l < pack_.geo.n_layers; ++l) {
         if (!pack_.geo.is_moe(l)) continue;

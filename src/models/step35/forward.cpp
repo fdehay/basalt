@@ -8,6 +8,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -241,7 +242,8 @@ struct Prof {
 bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, const int32_t* tokens, int T,
                  int n_layers, const ExpertSource& es, PrefixOutput* prefix, std::vector<float>* logits, KvCache* kv,
                  int64_t pos0, Step35ExpertTier* tier, const std::vector<int>* layer_devices,
-                 const std::vector<Step35ExpertTier*>* layer_tiers, std::string& err, ForwardWorkspace* workspace, const DeviceSample* sample = nullptr) {
+                 const std::vector<Step35ExpertTier*>* layer_tiers, std::string& err, ForwardWorkspace* workspace, const DeviceSample* sample = nullptr,
+                 basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr) {
     if (T <= 0 || T > kStep35MaxStep) {
         err = "step35 forward: T must be 1.." + std::to_string(kStep35MaxStep);
         return false;
@@ -590,7 +592,64 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
 
             std::vector<const uint8_t*> tier_blobs;
             double prof_tier_ms = 0;
-            if (tier_l) {
+            // CPU-pool path (decode only, first cut): tier misses are computed on the CPU pool from host RAM while
+            // the GPU computes the hits, instead of being copied over PCIe on the critical path. The pool is
+            // opt-in (BASALT_STEP35_CPU_POOL workers on the model); without it, or for T != 1, the copy path runs
+            // exactly as before. Any failure to build the CPU format falls back to the copy path for this layer.
+            const bool use_cpu_want = cpu_pool && tier_l && T == 1 && !prefix && es.host;
+            basalt::kernels::cpu::NativeFmt cpu_fmt;
+            bool use_cpu = false;
+            std::vector<uint8_t> tier_is_cpu;
+            std::vector<float> cpu_xn, cpu_rows;
+            std::vector<uint8_t> cpu_act;
+            std::vector<basalt::kernels::cpu::ExpertJobMulti> cpu_jobs;
+            bool cpu_batch = false;
+            if (use_cpu_want) {
+                std::string fmt_err;
+                if (basalt::kernels::cpu::native_fmt(el->gu_type, el->d_type, D, FF, cpu_fmt, fmt_err, clamp_exp)) {
+                    cpu_xn.resize((size_t) T * D);
+                    if (!ck(cudaMemcpy(cpu_xn.data(), xn.p, cpu_xn.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                            "cpu xn", err))
+                        return false;
+                    tier_blobs.resize((size_t) T * K);
+                    tier_is_cpu.assign((size_t) T * K, 0);
+                    const auto tier_stats0 = tier_l->stats();
+                    const auto prof_tier0 = ProfClock::now();
+                    const bool tier_ok =
+                        tier_l->begin_layer_cpu(l, host_ids.data(), T * K, tier_blobs.data(), tier_is_cpu.data(), st, err);
+                    if (prof.on) {
+                        prof_tier_ms = prof_ms(prof_tier0, ProfClock::now());
+                        prof.tier += prof_tier_ms;
+                        const auto tier_stats1 = tier_l->stats();
+                        prof.misses += tier_stats1.misses - tier_stats0.misses;
+                        prof.bytes += tier_stats1.bytes_copied - tier_stats0.bytes_copied;
+                    }
+                    if (!tier_ok) return false;
+                    cpu_act.assign(cpu_fmt.act_bytes, 0);
+                    basalt::kernels::cpu::native_quant_act(cpu_fmt, cpu_xn.data(), cpu_act.data());
+                    int n_miss = 0;
+                    for (int i = 0; i < T * K; ++i)
+                        if (tier_is_cpu[(size_t) i]) ++n_miss;
+                    cpu_rows.assign((size_t) n_miss * D, 0.f);
+                    cpu_jobs.reserve((size_t) n_miss);
+                    int mi = 0;
+                    for (int i = 0; i < T * K; ++i) {
+                        if (!tier_is_cpu[(size_t) i]) continue;
+                        const int e = host_ids[(size_t) i];
+                        basalt::kernels::cpu::ExpertJobMulti job;
+                        job.blob = es.host + el->offset + (size_t) e * el->blob_bytes;
+                        job.nt = 1;
+                        job.nact[0] = cpu_act.data();
+                        job.out[0] = cpu_rows.data() + (size_t) mi * D;
+                        cpu_jobs.push_back(job);
+                        ++mi;
+                    }
+                    if (!cpu_jobs.empty())
+                        cpu_batch = cpu_pool->start_split_multi_native(cpu_fmt, cpu_jobs.data(), (int) cpu_jobs.size());
+                    use_cpu = true;
+                }
+            }
+            if (tier_l && !use_cpu) {
                 tier_blobs.resize((size_t) T * K);
                 const auto tier_stats0 = tier_l->stats();
                 const auto prof_tier0 = ProfClock::now();
@@ -614,6 +673,10 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             for (int t = 0; t < T; ++t) {
                 const uint8_t* xt = (const uint8_t*) xq.p + (size_t) t * xq_col;
                 for (int kk = 0; kk < K; ++kk) {
+                    if (use_cpu && tier_is_cpu[(size_t) t * K + kk]) {
+                        if (prof.on) ++prof.experts;  // computed on the CPU pool, merged below
+                        continue;
+                    }
                     const int e = host_ids[(size_t) t * K + kk];
                     const uint8_t* blob = nullptr;
                     if (tier_l) {
@@ -649,8 +712,28 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                     }
                 }
             }
+            if (use_cpu) {
+                if (cpu_batch) cpu_pool->finish_split_multi_native();
+                int mi = 0;
+                for (int i = 0; i < T * K; ++i) {
+                    if (!tier_is_cpu[(size_t) i]) continue;
+                    const int t = i / K, kk = i % K;
+                    if (!ck(cudaMemcpyAsync(y.p, cpu_rows.data() + (size_t) mi * D, (size_t) D * sizeof(float),
+                                           cudaMemcpyHostToDevice, st),
+                            "cpu expert row", err))
+                        return false;
+                    basalt::kernels::add_scaled((float*) moe_dev.p + (size_t) t * D, (const float*) y.p,
+                                                (const float*) weights_d.p + (size_t) t * K + kk, D, st);
+                    ++mi;
+                }
+            }
             prof.end(2, st);
-            if (tier_l) tier_l->end_layer();
+            if (tier_l) {
+                tier_l->end_layer();
+                if (use_cpu && !tier_is_cpu.empty() &&
+                    !tier_l->admit_cpu(l, host_ids.data(), T * K, tier_is_cpu.data(), st, err))
+                    return false;
+            }
             if (prefix) {
                 std::vector<float> moe((size_t) T * D);
                 const auto prof_sync0 = ProfClock::now();
@@ -851,7 +934,7 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   const uint8_t* experts_host, std::vector<float>& logits, std::string& err, Step35ExpertTier* tier,
                   const std::vector<int>* layer_devices,
                   const std::vector<Step35ExpertTier*>* layer_tiers,
-                  ForwardWorkspace* workspace) {
+                  ForwardWorkspace* workspace, basalt::kernels::cpu::ExpertPool* cpu_pool) {
     if (!experts_host && !tier && !layer_tiers) {
         err = "step35 full: no experts";
         return false;
@@ -859,7 +942,7 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
     ExpertSource es;
     es.host = experts_host;
     return run_forward(p, dense, tokens, T, p.geo.n_layers, es, nullptr, &logits, nullptr, 0, tier, layer_devices,
-                       layer_tiers, err, workspace);
+                       layer_tiers, err, workspace, nullptr, cpu_pool);
 }
 
 bool kv_alloc(const Pack& p, int max_context, KvCache& kv, std::string& err,
@@ -909,7 +992,8 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   std::vector<float>& logits, std::string& err, Step35ExpertTier* tier,
                   const std::vector<int>* layer_devices,
                   const std::vector<Step35ExpertTier*>* layer_tiers,
-                  ForwardWorkspace* workspace, bool want_logits, const DeviceSample* sample) {
+                  ForwardWorkspace* workspace, bool want_logits, const DeviceSample* sample,
+                  basalt::kernels::cpu::ExpertPool* cpu_pool) {
     if (!want_logits || sample) logits.clear();
     if (sample && T != 1) {
         err = "step35 step: device sampling requires one row";
@@ -925,10 +1009,10 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
         const int first = (int) (kv.window - pos0);
         std::vector<float> a, b;
         if (!forward_step(p, dense, kv, experts_host, tokens, first, pos0, a, err, tier, layer_devices, layer_tiers,
-                          workspace, want_logits))
+                          workspace, want_logits, nullptr, cpu_pool))
             return false;
         if (!forward_step(p, dense, kv, experts_host, tokens + first, T - first, pos0 + first, b, err, tier,
-                          layer_devices, layer_tiers, workspace, want_logits))
+                          layer_devices, layer_tiers, workspace, want_logits, nullptr, cpu_pool))
             return false;
         logits = std::move(a);
         logits.insert(logits.end(), b.begin(), b.end());
@@ -937,7 +1021,7 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
     ExpertSource es;
     es.host = experts_host;
     return run_forward(p, dense, tokens, T, p.geo.n_layers, es, nullptr, want_logits && !sample ? &logits : nullptr, &kv,
-                       pos0, tier, layer_devices, layer_tiers, err, workspace, sample);
+                       pos0, tier, layer_devices, layer_tiers, err, workspace, sample, cpu_pool);
 }
 
 }  // namespace basalt::models::step35

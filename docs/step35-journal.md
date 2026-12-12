@@ -30,6 +30,48 @@ Extra copy streams buy nothing; the copy path is already at the gen3 link rate.
 
 ---
 
+## 2026-12-12 — CPU pool computes tier misses: **1.72x on conv decode** (branch `step35-cpu-pool`, opt-in)
+
+**Changed:** tier misses at T=1 (decode) no longer cross PCIe on the critical path. `Step35ExpertTier::begin_layer_cpu`
+flags misses instead of copying them; the forward quantizes the layer input on the host and dispatches the misses to
+`kernels::cpu::ExpertPool::start_split_multi_native` (the same pool `core::ExpertTier` drives) while the GPU computes
+the hits, joins, merges the CPU rows in the original (token, expert) order on the GPU, and admits the CPU-computed
+blobs into the tier on the copy stream (`admit_cpu`) for later tokens. `BASALT_STEP35_CPU_POOL=N` workers enables it
+(**unset/0: the copy path, unchanged**); any `native_fmt` failure falls back to the copy path for that layer. T>1
+(prefill chunks) is untouched. One pool is shared across both cards' tiers (the pool gate holds one batch at a time;
+the split's forwards are sequential).
+
+Baseline `6c37e0371`, split, `--gpu-share 2,1` (cut layers 0-28 / 29-44), default tier (95%, LFU), context 8192,
+`basalt-bench --fixtures step/data/bench/step35 --seed 1`:
+
+| test | pool off | pool 12 | pool 24 |
+|---|---:|---:|---:|
+| conv decode (1200 tok) | 16.42 tok/s | **28.30 (1.72x)** | 28.67 (1.75x) |
+| pp512 (590 tok) | 18.12 tok/s | 18.05 (1.00x) | — |
+
+12 workers saturate it; 24 adds nothing. The microbench behind this (`/tmp/step35-cpubench/`: synthetic blobs at true
+geometry through `native_fmt`/`native_gu_rows`/`native_down_rows`, AVX2 paths — this Xeon has no AVX512-VBMI) measured
+Q3_K/Q4_K at 9.4 GB/s single-thread, 50 GB/s at 12 threads, 60 GB/s at 24 against the 20.68 GB/s two-card PCIe
+aggregate, so the pool wins by ~3x in aggregate even before overlap. Q4_K uniform is 13.2 GB/s single-thread; Q8_0 is
+fastest (17 GB/s) but its 16.7 MB blobs need 188 GiB of host RAM and do not fit. Q4_0 was rejected: no upstream GGUF,
+no CPU `vec_dot` in Basalt's ggml traits (`native_fmt` refuses it), and byte-identical size to Q4_K with worse quality.
+Q2_0 is refused too (row width over the pool buffers).
+
+**Validation:** session parity with the pool off is bitwise as before (tier, MoE layers 3/43, split; the session test's
+two failures — workspace OOM on the second session at the default 95% tier, and `copy_logits` after sampled decode —
+are pre-existing on `6c37e0371` with the same messages, verified by stashing this branch). With the pool on
+(`BASALT_STEP35_TIER_PCT=80 BASALT_STEP35_CPU_POOL=12`, needed for the session test's second session to fit):
+prefill vs fork identical to the GPU path (`max abs 8.9752e-01`, `rel RMS 5.8377e-02`); decode vs full recompute
+`max abs 2.18e-01`, `rel RMS 1.9e-02` with the same top-1 (16) — the CPU path's Q8_K activations differ from the GPU's
+Q8_1 by rounding, accumulated over 42 layers at the same order as the GPU-vs-fork difference, not a math error. The
+SWA-ring chunk comparison becomes tolerance-level for the same reason (boundary splits create T=1 sub-steps that take
+the CPU path). CLI smoke: pool on and off both print `T 455, T 6102, T 294, T 10322`.
+
+**Not done:** promotion/admission policy beyond admit-after-compute, shipped profiles, T>1 (prefill) CPU dispatch,
+making the pool the default (needs long-context validation first: `pp16384` and a 32k+ context run).
+
+---
+
 ## 2026-12-12 — Decode breakdown, and the layer cut is already optimal
 
 **Changed:** nothing. Measured steady-state decode with `--diag-step35-profile`, split, `--gpu-share 2,1`,

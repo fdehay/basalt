@@ -138,50 +138,135 @@ bool Step35ExpertTier::begin_layer(int layer, const int32_t* ids, int k, const u
             out_slot_[(size_t) i] = slot;
             continue;
         }
-        int victim = -1;
-        for (size_t j = 0; j < slots_.size(); ++j) {
-            if (slots_[j].layer < 0) {
-                victim = (int) j;
-                break;
-            }
-        }
-        if (victim < 0) {
-            const auto colder = [&](size_t j, size_t v) {
-                if (lfu_ && slots_[j].uses != slots_[v].uses) return slots_[j].uses < slots_[v].uses;
-                return slots_[j].last < slots_[v].last;
-            };
-            for (size_t j = 0; j < slots_.size(); ++j) {
-                if (slots_[j].pinned) continue;
-                if (victim < 0 || colder(j, (size_t) victim)) victim = (int) j;
-            }
-        }
-        if (victim < 0) {
-            err = "step35 tier: no evictable slot for the layer's experts";
-            return false;
-        }
-        Slot& s = slots_[(size_t) victim];
-        if (s.layer >= 0) index_[(size_t) s.layer * (size_t) pack_.geo.n_expert + (size_t) s.expert] = -1;
-        const uint64_t off = el->offset + (uint64_t) e * el->blob_bytes;
-        if (off > host_.size() || el->blob_bytes > host_.size() - off) {
-            err = "step35 tier: expert blob outside the experts section";
-            return false;
-        }
-        if (cudaMemcpyAsync(s.ptr, host_.data() + off, (size_t) el->blob_bytes, cudaMemcpyHostToDevice,
-                            copy_stream_) != cudaSuccess ||
-            cudaEventRecord(slot_event_[(size_t) victim], copy_stream_) != cudaSuccess) {
-            err = "step35 tier: expert copy failed";
-            return false;
-        }
-        s.layer = layer;
-        s.expert = e;
-        s.pinned = true;
-        s.last = ++clock_;
-        s.uses = 1;
-        index_[key] = victim;
-        ++stats_.misses;
-        stats_.bytes_copied += el->blob_bytes;
-        out[i] = s.ptr;
+        const int victim = admit_miss(layer, e, el, err);
+        if (victim < 0) return false;
+        out[i] = slots_[(size_t) victim].ptr;
         out_slot_[(size_t) i] = victim;
+    }
+    return true;
+}
+
+int Step35ExpertTier::admit_miss(int layer, int e, const ExpertLayer* el, std::string& err) {
+    const size_t key = (size_t) layer * (size_t) pack_.geo.n_expert + (size_t) e;
+    int victim = -1;
+    for (size_t j = 0; j < slots_.size(); ++j) {
+        if (slots_[j].layer < 0) {
+            victim = (int) j;
+            break;
+        }
+    }
+    if (victim < 0) {
+        const auto colder = [&](size_t j, size_t v) {
+            if (lfu_ && slots_[j].uses != slots_[v].uses) return slots_[j].uses < slots_[v].uses;
+            return slots_[j].last < slots_[v].last;
+        };
+        for (size_t j = 0; j < slots_.size(); ++j) {
+            if (slots_[j].pinned) continue;
+            if (victim < 0 || colder(j, (size_t) victim)) victim = (int) j;
+        }
+    }
+    if (victim < 0) {
+        err = "step35 tier: no evictable slot for the layer's experts";
+        return -1;
+    }
+    Slot& s = slots_[(size_t) victim];
+    if (s.layer >= 0) index_[(size_t) s.layer * (size_t) pack_.geo.n_expert + (size_t) s.expert] = -1;
+    const uint64_t off = el->offset + (uint64_t) e * el->blob_bytes;
+    if (off > host_.size() || el->blob_bytes > host_.size() - off) {
+        err = "step35 tier: expert blob outside the experts section";
+        return -1;
+    }
+    if (cudaMemcpyAsync(s.ptr, host_.data() + off, (size_t) el->blob_bytes, cudaMemcpyHostToDevice,
+                        copy_stream_) != cudaSuccess ||
+        cudaEventRecord(slot_event_[(size_t) victim], copy_stream_) != cudaSuccess) {
+        err = "step35 tier: expert copy failed";
+        return -1;
+    }
+    s.layer = layer;
+    s.expert = e;
+    s.pinned = true;
+    s.last = ++clock_;
+    s.uses = 1;
+    index_[key] = victim;
+    ++stats_.misses;
+    stats_.bytes_copied += el->blob_bytes;
+    return victim;
+}
+
+bool Step35ExpertTier::begin_layer_cpu(int layer, const int32_t* ids, int k, const uint8_t** out, uint8_t* is_cpu,
+                                       void* stream, std::string& err) {
+    if (!ok_) {
+        err = "step35 tier: not open";
+        return false;
+    }
+    if (k < 0) {
+        err = "step35 tier: a negative expert count";
+        return false;
+    }
+    for (int i = 0; i < k; ++i) {
+        const int e = ids[i];
+        if (e < 0 || e >= pack_.geo.n_expert) {
+            err = "step35 tier: expert id out of range";
+            return false;
+        }
+    }
+    if (cudaEventRecord(sync_event_, (cudaStream_t) stream) != cudaSuccess ||
+        cudaStreamWaitEvent(copy_stream_, sync_event_, 0) != cudaSuccess) {
+        err = "step35 tier: cannot order the copy stream";
+        return false;
+    }
+    out_slot_.assign((size_t) k, -1);
+    for (Slot& s : slots_) s.pinned = false;
+    for (int i = 0; i < k; ++i) {
+        const int e = ids[i];
+        const size_t key = (size_t) layer * (size_t) pack_.geo.n_expert + (size_t) e;
+        const int slot = index_[key];
+        if (slot >= 0) {
+            Slot& s = slots_[(size_t) slot];
+            s.pinned = true;
+            s.last = ++clock_;
+            ++s.uses;
+            ++stats_.hits;
+            out[i] = s.ptr;
+            out_slot_[(size_t) i] = slot;
+            is_cpu[i] = 0;
+        } else {
+            out[i] = nullptr;
+            is_cpu[i] = 1;
+            ++stats_.cpu_misses;
+        }
+    }
+    return true;
+}
+
+bool Step35ExpertTier::admit_cpu(int layer, const int32_t* ids, int k, const uint8_t* is_cpu, void* stream,
+                                 std::string& err) {
+    if (!ok_) {
+        err = "step35 tier: not open";
+        return false;
+    }
+    if (cudaEventRecord(sync_event_, (cudaStream_t) stream) != cudaSuccess ||
+        cudaStreamWaitEvent(copy_stream_, sync_event_, 0) != cudaSuccess) {
+        err = "step35 tier: cannot order the copy stream";
+        return false;
+    }
+    const ExpertLayer* el = nullptr;
+    for (const ExpertLayer& e : pack_.experts) {
+        if (e.layer == layer) {
+            el = &e;
+            break;
+        }
+    }
+    if (!el) {
+        err = "step35 tier: no layout for layer " + std::to_string(layer);
+        return false;
+    }
+    for (int i = 0; i < k; ++i) {
+        if (!is_cpu[i]) continue;
+        const int e = ids[i];
+        const size_t key = (size_t) layer * (size_t) pack_.geo.n_expert + (size_t) e;
+        if (index_[key] >= 0) continue;  // admitted by an earlier entry of this layer, or already resident
+        if (admit_miss(layer, e, el, err) < 0) return false;
     }
     return true;
 }

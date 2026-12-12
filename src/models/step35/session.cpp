@@ -118,7 +118,7 @@ model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos,
             for (int l = 0; l < model_.pack().geo.n_layers; ++l)
                 if (model_.pack().geo.is_moe(l)) tiers[(size_t) l] = model_.tier_for_device(layer_devices_[(size_t) l]);
             if (!forward_step(model_.pack(), model_.dense(), kv_, model_.experts().data(), tokens, n, pos, logits, err,
-                              model_.tier(), &layer_devices_, &tiers, &workspace_, want_logits, sample))
+                              model_.tier(), &layer_devices_, &tiers, &workspace_, want_logits, sample, model_.cpu_pool()))
                 return {model::Status::Error, "step35: " + err};
         }
         logits_ = std::move(logits);

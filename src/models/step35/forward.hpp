@@ -1,6 +1,7 @@
 // src/models/step35/forward.hpp - the Step-3.7-Flash forward, built up a few layers at a time.
 #pragma once
 
+#include "basalt/kernels/cpu/pool.hpp"
 #include "models/step35/model.hpp"
 
 #include <cstdint>
@@ -63,7 +64,8 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   const uint8_t* experts_host, std::vector<float>& logits, std::string& err,
                   Step35ExpertTier* tier = nullptr, const std::vector<int>* layer_devices = nullptr,
                   const std::vector<Step35ExpertTier*>* layer_tiers = nullptr,
-                  ForwardWorkspace* workspace = nullptr);
+                  ForwardWorkspace* workspace = nullptr,
+                  basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr);
 
 /// The session's KV caches: full-attention layers hold `max_context` cells; sliding-window layers a `cap`-cell ring
 /// (window + the largest step, so a chunk's future tokens never overwrite the past its earlier rows still read).
@@ -100,6 +102,7 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   std::vector<float>& logits, std::string& err, Step35ExpertTier* tier = nullptr,
                   const std::vector<int>* layer_devices = nullptr,
                   const std::vector<Step35ExpertTier*>* layer_tiers = nullptr,
-                  ForwardWorkspace* workspace = nullptr, bool want_logits = true, const DeviceSample* sample = nullptr);
+                  ForwardWorkspace* workspace = nullptr, bool want_logits = true, const DeviceSample* sample = nullptr,
+                  basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr);
 
 }  // namespace basalt::models::step35

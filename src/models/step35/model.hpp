@@ -6,6 +6,7 @@
 // prefill until the forward exists (milestone 2).
 #pragma once
 
+#include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "models/step35/expert_tier.hpp"
@@ -77,6 +78,9 @@ public:
         auto it = tiers_.find(device);
         return it == tiers_.end() ? nullptr : it->second.get();
     }
+    /// The CPU expert pool for misses the tier does not hold (null: misses are copied to the GPU as before).
+    /// Created in ensure_tier() when BASALT_STEP35_CPU_POOL names a worker count (> 0).
+    basalt::kernels::cpu::ExpertPool* cpu_pool() const { return cpu_pool_.get(); }
     /// The card each layer runs on (a two-card split; all zero on one card).
     const std::vector<int>& layer_devices() const { return layer_device_; }
     /// The loaded dense tensors by GGUF name (empty until plan()).
@@ -108,6 +112,7 @@ private:
     int split_context_ = 4096;            ///< the context split_spec sizes KV for
     int split_reserve_mib_ = 0;           ///< the main card reserve split_spec leaves
     int dense_file_ = -1;               ///< the plan's index for fd_ (set by plan)
+    std::unique_ptr<basalt::kernels::cpu::ExpertPool> cpu_pool_;  ///< last: destroyed first, before experts_/tiers_
 };
 
 }  // namespace basalt::models::step35
