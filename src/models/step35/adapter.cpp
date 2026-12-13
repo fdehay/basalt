@@ -19,7 +19,14 @@ class Adapter final : public model::ModelAdapter {
 public:
     const char* arch() const override { return kArch; }
 
-    int planned_spec(const program::CommonOptions&) const override { return 0; }   // no drafter
+    // Speculative decoding: the pack's MTP sidecar (3 NextN blocks) drafts by default; --spec sizes the window.
+    int planned_spec(const program::CommonOptions& o) const override {
+        if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
+        core::ModelFile file;
+        std::string err;
+        if (o.model.empty() || !file.open(o.model, err) || !file.load_meta(err)) return 0;
+        return file.meta().get("mtp") ? 3 : 0;
+    }
 
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
 

@@ -292,7 +292,7 @@ model::Result StepModel::attach(const model::LoadRequest& req, std::vector<std::
     // into host memory on the first request until the RAM tier lands.
     const int ctx = req.max_context > 0 ? (int) std::min<int64_t>(req.max_context, 1 << 30) : 4096;
     sessions.push_back(
-        std::make_unique<StepSession>(*this, req.paths.empty() ? path_ : req.paths.front(), ctx, layer_device_));
+        std::make_unique<StepSession>(*this, req.paths.empty() ? path_ : req.paths.front(), ctx, layer_device_, req.spec));
     basalt::log::info("basalt step35", "dense weights on the GPU; session context %d", ctx);
     return {};
 }

@@ -926,10 +926,11 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
         const DevTensor* oh = need("output.weight");
         if (!on || !oh) return false;
         if (hidden) {
-            // MTP draft input: the last row's residual stream (post layers, pre output-norm), on the main card.
-            hidden->resize((size_t) D);
-            if (!ck(cudaMemcpyAsync(hidden->data(), (const float*) x.p + (size_t) (T - 1) * D, (size_t) D * 4,
-                                   cudaMemcpyDeviceToHost, st),
+            // MTP draft input: the residual stream rows (post layers, pre output-norm), on the main card. Decode
+            // windows are single-digit rows; prefill callers pass nullptr.
+            hidden->resize((size_t) T * D);
+            if (!ck(cudaMemcpyAsync(hidden->data(), (const float*) x.p, (size_t) T * D * 4, cudaMemcpyDeviceToHost,
+                                   st),
                     "hidden", err))
                 return false;
         }
