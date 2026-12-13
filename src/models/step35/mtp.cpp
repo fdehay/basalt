@@ -31,6 +31,7 @@ bool load_mtp(const std::string& path, const Pack& pack, MtpPack& out, std::stri
     GgufFile f(path, pack.mtp_range.offset, pack.mtp_range.bytes);
     out.range_offset = pack.mtp_range.offset;
     out.range_bytes = pack.mtp_range.bytes;
+    out.data_off = pack.mtp_range.offset + f.data_start();
     if (!ref(f, "token_embd.weight", out.token_embd, err) || !ref(f, "output.weight", out.output, err) ||
         !ref(f, "output_norm.weight", out.output_norm, err) || !ref(f, "rope_freqs.weight", out.rope_freqs, err))
         return false;

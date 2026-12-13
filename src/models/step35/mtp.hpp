@@ -28,7 +28,8 @@ struct MtpPack {
     int n_predict = 0;
     std::vector<MtpBlock> blocks;  ///< in draft order (45, 46, 47)
     TensorInfo token_embd, output, output_norm, rope_freqs;  ///< shared with the target
-    uint64_t range_offset = 0, range_bytes = 0;              ///< the sidecar's range in the .basalt file
+    uint64_t range_offset = 0, range_bytes = 0;  ///< the sidecar's range in the .basalt file
+    uint64_t data_off = 0;  ///< absolute offset of the tensor data section (range_offset + GGUF data_start)
 };
 
 // Parses the sidecar at `Pack::mtp_range` of an already-open pack. `path` is the .basalt file path (the range
