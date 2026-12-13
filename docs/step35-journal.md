@@ -88,6 +88,17 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-13 — UD-Q4_K_XL bake-off (Q8.2): **quality champion, decode slowest**
+
+UD-Q4_K_XL (122 GiB pack, `--verify` OK). Gate (20-chunk wikitext KLD vs BF16 base, decode path): PPL ratio
+**1.020**, KLD mean **0.036**, top-1 **96.2%** — beats Q4_K_S (1.050/0.062/95.2%). Same Q4_K experts with
+better dense tensors pays. Speed (split `--gpu-share 2,1`): conv decode (pool+promotion) **20.54 tok/s**
+(slowest of the three), pp16384 chunk-6144 **128.20 tok/s** (fastest prefill). Ladder after Q8.2: UD-Q4_K_XL =
+quality pack, Q4_K_S = mid, Q3_K_M = speed (parked on HDD, symlinked, per user decision — nothing deleted).
+HF: UD-Q4_XL uploaded (`027b285`), UD-Q2_XL uploaded (`dd8a647`), SHA256SUMS + README updated.
+
+---
+
 ## 2026-12-13 — Tuning: pool sweep + split rebalance (Q9.3/Q9.4)
 
 Pool sweep (conv decode, pool+promotion): pool 8 **30.49**, 12 **32.38** (baseline, stays), 16 **31.45**,
