@@ -72,6 +72,22 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-13 — MTP increments 1–2 (branch `step35-mtp`): **parser + draft forward pass**
+
+- Parser (`6962f324c`): `load_mtp` reads the sidecar GGUF in place from `mtp/gguf` (`GgufFile` over the range,
+  no extraction), validates `n_predict=3`, names all 55 tensors into 3 dense blocks. CPU test vs the real pack:
+  blk.45-47, `eh_proj [8192 4096]`. Sidecar geometry: SWA blocks (96/8 heads, window 512, rope 1e4), dense FFN
+  11264, fused (emb||hidden) input.
+- Draft forward (`2ce2ea73d`): per block eh_proj → SWA attention over a 521-cell fp16 draft ring (anchored
+  window kernel, causal; drafts write into the ring, the target overwrites on verify) → dense FFN → shared head.
+  Reuses target kernels shot-for-shot. GPU test: finite, **bitwise deterministic** across fresh draft state,
+  valid argmax ids. Random hidden inputs give meaningless drafts (expected) — real acceptance needs target hidden
+  states from the session (increment 3: expose `x` + verify loop with KV/tier rollback).
+- Draft state lives on the main card (3.45 GiB weights + 2 MiB ring); draft tokens cross to the verify forward as
+  id arrays. Single-card draft assumption holds for split mode.
+
+---
+
 ## 2026-12-13 — Tuning: pool sweep + split rebalance (Q9.3/Q9.4)
 
 Pool sweep (conv decode, pool+promotion): pool 8 **30.49**, 12 **32.38** (baseline, stays), 16 **31.45**,
