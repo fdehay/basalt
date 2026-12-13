@@ -72,6 +72,26 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-13 — MTP increments 3b+3c (branch `step35-mtp`): **session speculative decode works**
+
+- Hidden exposure (`640d0efa7`): `forward_step/full` take optional hidden rows (residual stream, pre norm, main
+  card); session captures them on decode windows. Parity repairs in the same pass: session-parity gates to
+  fork-order tolerances (pre-existing failure at HEAD, both trees) + `copy_logits` now serves the on-device
+  sampler row; suite fully green.
+- Verify (`28e2b21fc`): greedy windows (T=1+N, `drawn_drafts`) verified in one grouped forward — longest-prefix
+  acceptance, bonus pick, `tree_accepted`/`row_tokens` per the engine contract, pos rewind to the frontier.
+  Drafts via `draft_begin`/`draft_end` (sync chain), draft weights load in `prepare` before the tier sizes
+  (3.45 GiB reserved; ~480 fewer tier slots — the speculative tradeoff). Adapter `planned_spec` enables spec=3
+  by default with a sidecar. Sampled requests stay plain (spec sampling needs draft probs, out of scope).
+- Device-resident chain (3c): `draft_argmax_conf` kernel (ops.cu); the whole 3-block chain runs sync-free
+  (device token ids feed embeddings directly), one sync per window.
+- Spec test: **deterministic** (pool off — the CPU pool itself races run-to-run), **95.1% acceptance**
+  (137/144), spec stream **extends plain token-for-token** over all 49 steps. Test-harness speed +18%
+  (12.5 vs 10.6 tok/s, copy-bound verify at a small test tier, no pool — verify windows T>1 skip the CPU pool).
+  Production greedy speedup pending (conv fixtures are sampled → drafts suppress by design).
+
+---
+
 ## 2026-12-13 — MTP increments 1–2 (branch `step35-mtp`): **parser + draft forward pass**
 
 - Parser (`6962f324c`): `load_mtp` reads the sidecar GGUF in place from `mtp/gguf` (`GgufFile` over the range,
