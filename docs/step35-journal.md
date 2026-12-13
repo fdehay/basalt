@@ -72,6 +72,20 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-13 — 200k validation at fp16 (Q9.1 outcome C): **viable, 57 tok/s**
+
+pp-bench, split `--gpu-share 2,1`, chunk 6144, `--stall-seconds 3600` (the stock 60 s stall watchdog kills
+long prefills during prompt feeding — that was the earlier "crash", not OOM):
+
+- pp131072: **71.97 tok/s** (144697 tokens)
+- pp196608: **57.25 tok/s** (217033 tokens, ~63 min prefill)
+
+Tier at 196k: main card **502 slots** (3.49 GiB), second **1199** (8.32 GiB) — KV (full layers ~10 GB total,
+2:1 main/second) squeezes the tier but the run completes without OOM. 200k context is usable at fp16; int8 KV
+(Q9.1 kernel project) stays deferred until tier pressure hurts decode in practice.
+
+---
+
 ## 2026-12-12 — Chunk raise C2: MoE token-slicing, cap 6144: **pp16384 103 → 124 tok/s** (branch `step35-chunk-raise`)
 
 **Changed:** grouped prefill now runs in 512-token slices inside one forward (group tables, `y_entries`, scratch
