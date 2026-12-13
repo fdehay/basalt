@@ -72,6 +72,17 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-13 — UD-Q2_K_XL bake-off (Q8.3): **quality gate FAILS, pack rejected**
+
+UD-Q2_K_XL (68.6 GiB pack, `--verify` OK). Gate (20-chunk wikitext KLD vs BF16 base, decode path): PPL ratio
+**1.777**, KLD mean **0.587**, top-1 **78.4%** — vs Q3_K_M 1.217/0.229/87.1% and Q4_K_S 1.050/0.062/95.2%.
+2-bit experts collapse quality despite the model's scale. Speeds (for the record, pack rejected anyway): conv
+decode with CPU pool+promotion **33.02 tok/s** (Q3_K_M: 32.38), pp16384 chunk-6144 **170.76 tok/s** (Q3_K_M:
+124.28) — smallest blobs win speed, quality vetoes. **Q9.7 (Q2_K decode port) cancelled.** Q3_K_M stays the
+speed pack, Q4_K_S the quality pack. Q2 pack parked on HF + local (no deletion per user decision).
+
+---
+
 ## 2026-12-13 — 200k validation at fp16 (Q9.1 outcome C): **viable, 57 tok/s**
 
 pp-bench, split `--gpu-share 2,1`, chunk 6144, `--stall-seconds 3600` (the stock 60 s stall watchdog kills
