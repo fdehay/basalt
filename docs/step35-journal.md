@@ -72,6 +72,23 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-13 — Tuning: pool sweep + split rebalance (Q9.3/Q9.4)
+
+Pool sweep (conv decode, pool+promotion): pool 8 **30.49**, 12 **32.38** (baseline, stays), 16 **31.45**,
+24 **31.55** tok/s. Pool 12 is the spot (bigger oversubscribes the Xeon); tune later under MTP (draft windows
+change routing patterns).
+
+Split sweep (cut via `--gpu-share`, chunk 6144 pp / pool+promotion conv); the 2,1 baseline (cut 0-28/29-44) is
+pp **124.28**, conv **32.38**:
+- 1,1 (cut 0-16/17-44): pp **105.63**, conv **26.26** — worse both
+- 3,1 (cut 0-34/35-44): pp **136.73** (+10%), conv **26.96** — prefill wins, decode loses
+- 1,2 (cut 0-5/6-44): pp engine crash, conv **10.43** — unusable
+
+Verdict: keep **2,1** (decode-first: prefill gain at 3,1 costs 17% decode; the main card becomes the decode
+bottleneck before the second card's slower per-layer time is reached).
+
+---
+
 ## 2026-12-13 — UD-Q2_K_XL bake-off (Q8.3): **quality gate FAILS, pack rejected**
 
 UD-Q2_K_XL (68.6 GiB pack, `--verify` OK). Gate (20-chunk wikitext KLD vs BF16 base, decode path): PPL ratio
