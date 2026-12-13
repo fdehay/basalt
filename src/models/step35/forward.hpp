@@ -68,7 +68,7 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   Step35ExpertTier* tier = nullptr, const std::vector<int>* layer_devices = nullptr,
                   const std::vector<Step35ExpertTier*>* layer_tiers = nullptr,
                   ForwardWorkspace* workspace = nullptr,
-                  basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr);
+                  basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr, std::vector<float>* hidden = nullptr);
 
 /// The session's KV caches: full-attention layers hold `max_context` cells; sliding-window layers a `cap`-cell ring
 /// (window + the largest step, so a chunk's future tokens never overwrite the past its earlier rows still read).
@@ -106,6 +106,6 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   const std::vector<int>* layer_devices = nullptr,
                   const std::vector<Step35ExpertTier*>* layer_tiers = nullptr,
                   ForwardWorkspace* workspace = nullptr, bool want_logits = true, const DeviceSample* sample = nullptr,
-                  basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr);
+                  basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr, std::vector<float>* hidden = nullptr);
 
 }  // namespace basalt::models::step35

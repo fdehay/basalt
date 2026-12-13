@@ -284,14 +284,16 @@ model::Result StepSession::set_logit_bias(const float* bias) {
 }
 
 model::Result StepSession::copy_logits(int row, float* out) {
-    if (row < 0 || row >= logits_rows_) return {model::Status::Error, "step35: logits row out of range"};
     if (logits_on_device_) {
+        // The device sampler stages exactly one row (the sampled step's logits).
+        if (row != 0) return {model::Status::Error, "step35: logits row out of range"};
         core::OnDevice head(0);
         const size_t bytes = (size_t) model_.pack().geo.n_vocab * sizeof(float);
         if (cudaMemcpy(out, d_logits_, bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "step35: logits readback"};
         return {};
     }
+    if (row < 0 || row >= logits_rows_) return {model::Status::Error, "step35: logits row out of range"};
     const int64_t vocab = model_.pack().geo.n_vocab;
     std::memcpy(out, logits_.data() + (size_t) row * vocab, (size_t) vocab * sizeof(float));
     return {};

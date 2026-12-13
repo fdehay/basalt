@@ -243,7 +243,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                  int n_layers, const ExpertSource& es, PrefixOutput* prefix, std::vector<float>* logits, KvCache* kv,
                  int64_t pos0, Step35ExpertTier* tier, const std::vector<int>* layer_devices,
                  const std::vector<Step35ExpertTier*>* layer_tiers, std::string& err, ForwardWorkspace* workspace, const DeviceSample* sample = nullptr,
-                 basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr) {
+                 basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr, std::vector<float>* hidden = nullptr) {
     if (T <= 0 || T > kStep35MaxStep) {
         err = "step35 forward: T must be 1.." + std::to_string(kStep35MaxStep);
         return false;
@@ -925,6 +925,14 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
         const DevTensor* on = need("output_norm.weight");
         const DevTensor* oh = need("output.weight");
         if (!on || !oh) return false;
+        if (hidden) {
+            // MTP draft input: the last row's residual stream (post layers, pre output-norm), on the main card.
+            hidden->resize((size_t) D);
+            if (!ck(cudaMemcpyAsync(hidden->data(), (const float*) x.p + (size_t) (T - 1) * D, (size_t) D * 4,
+                                   cudaMemcpyDeviceToHost, st),
+                    "hidden", err))
+                return false;
+        }
         prof.begin(3, st);
         // A wide step only needs its last row's logits, and T rows of a 128896 vocabulary would not fit the scratch
         // arena (512 rows is 264 MiB). Up to kStep35MmvqCols rows every row is still produced, as before.
@@ -1068,7 +1076,8 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   const uint8_t* experts_host, std::vector<float>& logits, std::string& err, Step35ExpertTier* tier,
                   const std::vector<int>* layer_devices,
                   const std::vector<Step35ExpertTier*>* layer_tiers,
-                  ForwardWorkspace* workspace, basalt::kernels::cpu::ExpertPool* cpu_pool) {
+                  ForwardWorkspace* workspace, basalt::kernels::cpu::ExpertPool* cpu_pool,
+                  std::vector<float>* hidden) {
     if (!experts_host && !tier && !layer_tiers) {
         err = "step35 full: no experts";
         return false;
@@ -1076,7 +1085,7 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
     ExpertSource es;
     es.host = experts_host;
     return run_forward(p, dense, tokens, T, p.geo.n_layers, es, nullptr, &logits, nullptr, 0, tier, layer_devices,
-                       layer_tiers, err, workspace, nullptr, cpu_pool);
+                       layer_tiers, err, workspace, nullptr, cpu_pool, hidden);
 }
 
 bool kv_alloc(const Pack& p, int max_context, KvCache& kv, std::string& err,
@@ -1127,7 +1136,7 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   const std::vector<int>* layer_devices,
                   const std::vector<Step35ExpertTier*>* layer_tiers,
                   ForwardWorkspace* workspace, bool want_logits, const DeviceSample* sample,
-                  basalt::kernels::cpu::ExpertPool* cpu_pool) {
+                  basalt::kernels::cpu::ExpertPool* cpu_pool, std::vector<float>* hidden) {
     if (!want_logits || sample) logits.clear();
     if (sample && T != 1) {
         err = "step35 step: device sampling requires one row";
@@ -1143,10 +1152,10 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
         const int first = (int) (kv.window - pos0);
         std::vector<float> a, b;
         if (!forward_step(p, dense, kv, experts_host, tokens, first, pos0, a, err, tier, layer_devices, layer_tiers,
-                          workspace, want_logits, nullptr, cpu_pool))
+                          workspace, want_logits, nullptr, cpu_pool, hidden))
             return false;
         if (!forward_step(p, dense, kv, experts_host, tokens + first, T - first, pos0 + first, b, err, tier,
-                          layer_devices, layer_tiers, workspace, want_logits, nullptr, cpu_pool))
+                          layer_devices, layer_tiers, workspace, want_logits, nullptr, cpu_pool, hidden))
             return false;
         logits = std::move(a);
         logits.insert(logits.end(), b.begin(), b.end());
@@ -1155,7 +1164,7 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
     ExpertSource es;
     es.host = experts_host;
     return run_forward(p, dense, tokens, T, p.geo.n_layers, es, nullptr, want_logits && !sample ? &logits : nullptr, &kv,
-                       pos0, tier, layer_devices, layer_tiers, err, workspace, sample, cpu_pool);
+                       pos0, tier, layer_devices, layer_tiers, err, workspace, sample, cpu_pool, hidden);
 }
 
 }  // namespace basalt::models::step35
