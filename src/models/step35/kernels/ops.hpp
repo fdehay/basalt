@@ -19,4 +19,8 @@ void swiglu_postclamp(const float* g, const float* u, float limit, float* h, int
 /// and is overwritten (the caller does not zero it).
 void moe_combine(const float* y, const float* weights, float* out, int T, int K, int D, void* stream);
 
+/// draft_argmax_conf: argmax over `logits` (n floats) into `tok`, and the max softmax probability into `conf`.
+/// One block of 256 threads. On `stream`.
+void draft_argmax_conf(const float* logits, int n, int32_t* tok, float* conf, void* stream);
+
 }  // namespace basalt::models::step35::kernels

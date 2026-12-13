@@ -81,6 +81,8 @@ private:
     void* d_hout_ = nullptr;
     void* d_lg_ = nullptr;
     int32_t* d_tid_ = nullptr;
+    void* d_dtoks_ = nullptr;   ///< chain output tokens (8 int32, device)
+    void* d_dconfs_ = nullptr;  ///< chain output confidences (8 floats, device)
     const std::function<void()>* draft_hook_ = nullptr;
     int draft_err_count_ = 0;
     int64_t last_wpos_ = 0;      ///< start position of the last decode window (decode_kept rewinds pos_ from it)

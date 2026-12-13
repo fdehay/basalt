@@ -70,6 +70,8 @@ void q8_row(const float* x, uint8_t* xq, int n_in, cudaStream_t st) {
     basalt::kernels::native_quantize_q8_1(x, xq, n_in, 1, st);
 }
 
+// (draft_argmax_conf lives in kernels/ops.cu: CUDA kernels cannot be declared in a .cpp.)
+
 // One Q8_1 row through one weight matrix (single-token draft: ncols = 1).
 void matvec(uint32_t type, const void* w, const uint8_t* xq, float* y, int n_in, int n_out, cudaStream_t st) {
     basalt::kernels::native_mmvq(type, w, xq, y, n_in, n_out, 1, st);
@@ -113,6 +115,7 @@ bool mtp_draft_load(const std::string& pack_path, const MtpPack& mtp, const Geom
         out.block_types.push_back(std::move(tv));
     }
     if (!copy_tensor(f, dev, mtp.token_embd, mtp.data_off, out.emb_dev, err)) return false;
+    out.emb_type = mtp.token_embd.type;
     if (!ck(cudaMalloc(&out.ring_k, (size_t) out.ring_cap * out.kvdim * 2), "ring k", err) ||
         !ck(cudaMalloc(&out.ring_v, (size_t) out.ring_cap * out.kvdim * 2), "ring v", err) ||
         !ck(cudaMemset(out.ring_k, 0, (size_t) out.ring_cap * out.kvdim * 2), "ring k zero", err) ||
@@ -131,6 +134,9 @@ bool mtp_draft_load(const std::string& pack_path, const MtpPack& mtp, const Geom
                          kd * 4, qd * 4, qd * 4, (size_t) 96 * 4, d_ * 4, ff * 4, ff * 4, (ff / 32) * 36, d_ * 4,
                          size_t(4)})
             total += align(s);
+        out.step_ws_bytes = total;
+        // Chain scratch after the step range: h, h_out, emb, logits + 8 (toks, confs, tid).
+        total += align((size_t) 3 * d_ * 4) + align((size_t) geo.n_vocab * 4) + align(9 * 4);
         if (!ck(cudaMalloc(&out.ws, total), "workspace", err)) return false;
         out.ws_bytes = total;
     }
@@ -150,6 +156,41 @@ void mtp_draft_free(MtpDraft& d) {
     }
 }
 
+bool mtp_draft_chain(MtpDraft& d, const float* h0, const int32_t* anchor, int64_t pos, int n, int32_t* toks,
+                    float* confs, void* stream, std::string& err) {
+    // Device-resident chain: argmax + confidence per block on device, the token id feeds the next embedding.
+    // No host round-trip and one sync at the end. Scratch sits after mtp_draft_step's bump range.
+    auto st = (cudaStream_t) stream;
+    const int D = d.d;
+    uint8_t* cb = (uint8_t*) d.ws + d.step_ws_bytes;
+    float* h_cur = (float*) cb;
+    float* h_out = h_cur + D;
+    float* emb = h_out + D;
+    float* logits = emb + D;
+    int32_t* tid = (int32_t*) (logits + d.vocab);
+    if (cudaMemcpyAsync(h_cur, h0, (size_t) D * 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+        cudaMemcpyAsync(tid, anchor, sizeof(int32_t), cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        err = "step35 mtp draft: chain upload";
+        return false;
+    }
+    const uint32_t emb_type = d.emb_type;
+    for (int k = 0; k < n; ++k) {
+        basalt::kernels::iq_embed_rows((int) emb_type, d.emb_dev, basalt::kernels::iq_row_bytes((int) emb_type, D),
+                                       tid, 1, D, emb, st);
+        if (!mtp_draft_step(d, k, h_cur, emb, pos + 1 + k, h_out, logits, st, err)) return false;
+        kernels::draft_argmax_conf(logits, d.vocab, toks + k, confs + k, st);
+        if (cudaMemcpyAsync(tid, toks + k, sizeof(int32_t), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(h_cur, h_out, (size_t) D * 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+            err = "step35 mtp draft: chain carry";
+            return false;
+        }
+    }
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        err = "step35 mtp draft: chain sync";
+        return false;
+    }
+    return true;
+}
 bool mtp_draft_step(MtpDraft& d, int block, const float* h, const float* tok_emb, int64_t pos, float* h_out,
                     float* logits, void* stream, std::string& err) {
     if (block < 0 || block >= d.n_predict) {

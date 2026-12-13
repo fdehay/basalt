@@ -35,6 +35,8 @@ struct MtpDraft {
     void* scratch = nullptr;  ///< attention scratch (decode scratch floats)
     void* ws = nullptr;       ///< forward workspace base
     size_t ws_bytes = 0;
+    size_t step_ws_bytes = 0;  ///< mtp_draft_step's bump usage; the chain scratch lives after it
+    uint32_t emb_type = 8;     ///< token_embd ggml type (token gather in the chain)
 };
 
 enum class MtpDraftSlot : int {
@@ -71,5 +73,12 @@ void mtp_draft_free(MtpDraft& d);
 /// Returns false with `err` on CUDA failure.
 bool mtp_draft_step(MtpDraft& d, int block, const float* h, const float* tok_emb, int64_t pos, float* h_out,
                     float* logits, void* stream, std::string& err);
+
+/// The full draft chain, device-resident: block k's argmax feeds block k+1's embedding with no host round-trip.
+/// `h0` (d, device) + `anchor` (device token id) seed block 0; writes `n` tokens to `toks` (n int32, device)
+/// and confidences (max softmax prob) to `confs` (n floats, device). Positions are pos+1 .. pos+n. One stream
+/// sync at the end; returns false with `err` on CUDA failure.
+bool mtp_draft_chain(MtpDraft& d, const float* h0, const int32_t* anchor, int64_t pos, int n, int32_t* toks,
+                    float* confs, void* stream, std::string& err);
 
 }  // namespace basalt::models::step35

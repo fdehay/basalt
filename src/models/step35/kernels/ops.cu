@@ -61,4 +61,43 @@ void moe_combine(const float* y, const float* weights, float* out, int T, int K,
     moe_combine_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(y, weights, out, T, K, D);
 }
 
+__global__ void draft_argmax_conf_kernel(const float* logits, int n, int32_t* tok, float* conf) {
+    __shared__ float s_v[256];
+    __shared__ int s_i[256];
+    float best = -3.4028235e30f;
+    int idx = -1;
+    for (int i = threadIdx.x; i < n; i += 256) {
+        const float v = logits[i];
+        if (v > best) {
+            best = v;
+            idx = i;
+        }
+    }
+    s_v[threadIdx.x] = best;
+    s_i[threadIdx.x] = idx;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < (unsigned) s && s_v[threadIdx.x + s] > s_v[threadIdx.x]) {
+            s_v[threadIdx.x] = s_v[threadIdx.x + s];
+            s_i[threadIdx.x] = s_i[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) tok[0] = s_i[0];
+    __shared__ double s_s[256];
+    double sum = 0.0;
+    for (int i = threadIdx.x; i < n; i += 256) sum += std::exp((double) (logits[i] - s_v[0]));
+    s_s[threadIdx.x] = sum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < (unsigned) s) s_s[threadIdx.x] += s_s[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) conf[0] = (float) (1.0 / s_s[0]);
+}
+
+void draft_argmax_conf(const float* logits, int n, int32_t* tok, float* conf, void* stream) {
+    draft_argmax_conf_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(logits, n, tok, conf);
+}
+
 }  // namespace basalt::models::step35::kernels

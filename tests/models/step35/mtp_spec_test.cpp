@@ -9,6 +9,7 @@
 #include "models/step35/session.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -137,11 +138,20 @@ int main(int argc, char** argv) {
     std::vector<int32_t> plain, spec, spec2;
     int a0 = 0, d0 = 0, a1 = 0, d1 = 0, a2 = 0, d2 = 0;
     // Spec session first: its prepare loads the draft before the shared tier sizes itself.
-    if (!run_session(model, pack, 3, toks, spec, a1, d1) || !run_session(model, pack, 3, toks, spec2, a2, d2) ||
-        !run_session(model, pack, 0, toks, plain, a0, d0)) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool rok = run_session(model, pack, 3, toks, spec, a1, d1) && run_session(model, pack, 3, toks, spec2, a2, d2);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double spec_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const bool pok = rok && run_session(model, pack, 0, toks, plain, a0, d0);
+    const auto t2 = std::chrono::steady_clock::now();
+    const double plain_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    if (!pok) {
         std::printf("step35 mtp spec test: FAILED (run)\n");
         return 1;
     }
+    std::printf("spec: %zu tokens in %.0f ms = %.1f tok/s (plain: %zu in %.0f ms = %.1f tok/s)\n", spec.size(),
+                spec_ms / 2, 2000.0 * (double) spec.size() / spec_ms, plain.size(), plain_ms,
+                1000.0 * (double) plain.size() / plain_ms);
     // Spec verify windows run the grouped kernel (T>1) while plain rows run per-pair: grouped-vs-per-pair rounding
     // is fork-gap order by design, and any borderline argmax flip cascades autoregressively - so stream equality
     // vs plain is NOT the gate. Gates: (1) spec runs are bitwise deterministic, (2) acceptance is high.

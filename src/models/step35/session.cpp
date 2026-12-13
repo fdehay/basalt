@@ -86,6 +86,8 @@ StepSession::~StepSession() {
     if (d_hout_) cudaFree(d_hout_);
     if (d_lg_) cudaFree(d_lg_);
     if (d_tid_) cudaFree(d_tid_);
+    if (d_dtoks_) cudaFree(d_dtoks_);
+    if (d_dconfs_) cudaFree(d_dconfs_);
 }
 
 bool StepSession::ensure_kv(std::string& err) {
@@ -363,7 +365,8 @@ bool StepSession::ensure_draft(std::string& err) {
         return *p != nullptr;
     };
     if (!alloc(&d_h_, (size_t) D * 4) || !alloc(&d_emb_, (size_t) D * 4) || !alloc(&d_hout_, (size_t) D * 4) ||
-        !alloc(&d_lg_, (size_t) V * 4) || !alloc((void**) &d_tid_, 4)) {
+        !alloc(&d_lg_, (size_t) V * 4) || !alloc((void**) &d_tid_, 4) || !alloc(&d_dtoks_, 8 * 4) ||
+        !alloc(&d_dconfs_, 8 * 4)) {
         cudaGetLastError();
         err = "step35: draft scratch out of memory";
         return false;
@@ -387,44 +390,25 @@ model::Result StepSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     core::OnDevice here(0);
     cudaStream_t st = nullptr;
     cudaStreamCreate(&st);
-    draft_toks_.clear();
-    draft_conf_.clear();
+    draft_toks_.assign((size_t) draft_->n_predict, -1);
+    draft_conf_.assign((size_t) draft_->n_predict, 0.0f);
     const int count = std::min({n, spec_len_, draft_->n_predict});
-    // Chain: block k takes (previous hidden, embedding of the token feeding it) and predicts the next token.
+    // Device-resident chain: hidden + anchor up, three blocks + argmax/conf on device, one copy down.
     if (cudaMemcpyAsync(d_h_, last_hidden_.data(), (size_t) D * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaMemcpyAsync(d_tid_, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
         cudaStreamDestroy(st);
         return {model::Status::Error, "step35: draft upload"};
     }
-    const uint32_t emb_type = draft_mtp_.token_embd.type;
-    std::vector<float> lg((size_t) model_.pack().geo.n_vocab);
-    for (int k = 0; k < count; ++k) {
-        basalt::kernels::iq_embed_rows((int) emb_type, draft_->emb_dev,
-                                       basalt::kernels::iq_row_bytes((int) emb_type, D), d_tid_, 1, D,
-                                       (float*) d_emb_, st);
-        if (!mtp_draft_step(*draft_, k, (const float*) d_h_, (const float*) d_emb_, pos + 1 + k, (float*) d_hout_,
-                            (float*) d_lg_, st, err)) {
-            cudaStreamDestroy(st);
-            return {model::Status::Error, "step35: " + err};
-        }
-        if (cudaStreamSynchronize(st) != cudaSuccess ||
-            cudaMemcpy(lg.data(), d_lg_, lg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
-            cudaMemcpyAsync(d_h_, d_hout_, (size_t) D * 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
-            cudaStreamDestroy(st);
-            return {model::Status::Error, "step35: draft readback"};
-        }
-        const auto best = std::max_element(lg.begin(), lg.end());
-        const float m = *best;
-        double sum = 0.0;
-        for (float v : lg) sum += std::exp((double) (v - m));
-        draft_toks_.push_back((int32_t) (best - lg.begin()));
-        draft_conf_.push_back((float) (1.0 / sum));
-        if (cudaMemcpyAsync(d_tid_, &draft_toks_.back(), sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
-            cudaStreamDestroy(st);
-            return {model::Status::Error, "step35: draft token upload"};
-        }
+    if (!mtp_draft_chain(*draft_, (const float*) d_h_, d_tid_, pos, count, (int32_t*) d_dtoks_, (float*) d_dconfs_, st,
+                         err)) {
+        cudaStreamDestroy(st);
+        return {model::Status::Error, "step35: " + err};
     }
-    cudaStreamSynchronize(st);
+    if (cudaMemcpy(draft_toks_.data(), d_dtoks_, (size_t) count * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(draft_conf_.data(), d_dconfs_, (size_t) count * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaStreamDestroy(st);
+        return {model::Status::Error, "step35: draft chain readback"};
+    }
     cudaStreamDestroy(st);
     if (draft_hook_ && *draft_hook_) (*draft_hook_)();
     return {};
