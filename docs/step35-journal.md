@@ -13,6 +13,18 @@ measurement is not finished.
   settings (`BASALT_STEP35_TIER_PCT`, `BASALT_STEP35_TIER_LFU`); both change the result.
 - Report run-to-run spread before calling a small difference a win.
 
+## 2026-12-14 — pipeline-parallel split for grouped prefill (Q9.9) — **+49%/+64%**
+
+- Mechanism (`1984db456`): chunk k stage A on card 0 overlaps chunk k−1 stage B on card 1 (two worker chains,
+  per-stage tier tables, KV disjoint by construction, causality by chunk ordering + per-card streams — no
+  per-layer events needed). `run_forward` gained staged slicing; stage B takes over card 1's arena from the
+  shared workspace (`release` + stage reserve), keeping the workspace footprint at the synchronous level.
+  Flag: `BASALT_STEP35_PIPELINE=1` (Backlog 16 removes env knobs later).
+- A/B (Q4_K_S, split 2,1, chunk 6144): pp16384 **129.9 → 193.5 tok/s (+49%)**, pp32768 **120.7 → 198.0 (+64%)**;
+  conv 24.9 (was 25.2 — decode path untouched). Longprompt parity: checksum consistent.
+- Known follow-up: pp131k stage arenas reserve *after* tier sizing → OOM tight contexts. Fix is reserve-before-
+  tier for the stage arenas at prepare (small, scheduled later; not a regression — 131k sync path unaffected).
+
 ## 2026-12-14 — prefill ping-pong profile (Q9.9 pipeline split decision)
 
 pp16384 on Q4_K_S (129.6–129.9 tok/s, chunk 6144, split 2,1), 10 Hz nvidia-smi sampling over the prefill window:
