@@ -36,6 +36,9 @@ public:
     /// Allocates the card's arena up front at `bytes`, so a caller that sizes something else from free VRAM afterwards
     /// (the expert tier) leaves room for it.
     bool reserve(int device, size_t bytes, std::string& err);
+    /// Frees one card's arena (the pipelined prefill hands the second card's arena to a stage workspace so the total
+    /// workspace footprint matches the synchronous path).
+    void release(int device);
     void reset();
     size_t mark(int device) const;
     void rewind(int device, size_t mark);
@@ -62,13 +65,16 @@ bool forward_prefix(const Pack& p, const std::map<std::string, DevTensor>& dense
 
 /// The full model: embedding + every layer + output norm and head. `experts_host` is the pack's whole experts section
 /// in host memory (the simple correctness-first expert source; the tier replaces it). `logits` receives T rows of
-/// n_vocab floats. T <= 8. False with `err` on a missing tensor, an unsupported shape or a CUDA error.
+/// n_vocab floats. `layer_lo`/`layer_hi` slice the forward for pipelined stages (`in_hidden` seeds the first
+/// layer, skipping the embedding; `out_hidden` captures the last layer's output, skipping the head). Defaults
+/// reproduce the whole forward. T <= 8. False with `err` on a missing tensor, an unsupported shape or a CUDA error.
 bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, const int32_t* tokens, int T,
                   const uint8_t* experts_host, std::vector<float>& logits, std::string& err,
                   Step35ExpertTier* tier = nullptr, const std::vector<int>* layer_devices = nullptr,
                   const std::vector<Step35ExpertTier*>* layer_tiers = nullptr,
                   ForwardWorkspace* workspace = nullptr,
-                  basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr);
+                  basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr, int layer_lo = 0, int layer_hi = -1,
+                  const std::vector<float>* in_hidden = nullptr, std::vector<float>* out_hidden = nullptr);
 
 /// The session's KV caches: full-attention layers hold `max_context` cells; sliding-window layers a `cap`-cell ring
 /// (window + the largest step, so a chunk's future tokens never overwrite the past its earlier rows still read).
@@ -100,12 +106,14 @@ struct DeviceSample {
 /// One step of the session: T tokens at positions pos0..pos0+T-1 (T <= 8), writing their K/V into `kv` and reading
 /// the past from it, then the output norm and head. `logits` receives T rows of n_vocab floats. `experts_host` is the
 /// pack's whole experts section in host memory. With `want_logits` false, only update KV and clear `logits`.
+/// `layer_lo`/`layer_hi`/`in_hidden`/`out_hidden` slice the step for pipelined stages (see `forward_full`).
 bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, KvCache& kv,
                   const uint8_t* experts_host, const int32_t* tokens, int T, int64_t pos0,
                   std::vector<float>& logits, std::string& err, Step35ExpertTier* tier = nullptr,
                   const std::vector<int>* layer_devices = nullptr,
                   const std::vector<Step35ExpertTier*>* layer_tiers = nullptr,
                   ForwardWorkspace* workspace = nullptr, bool want_logits = true, const DeviceSample* sample = nullptr,
-                  basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr);
+                  basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr, int layer_lo = 0, int layer_hi = -1,
+                  const std::vector<float>* in_hidden = nullptr, std::vector<float>* out_hidden = nullptr);
 
 }  // namespace basalt::models::step35

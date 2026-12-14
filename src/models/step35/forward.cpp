@@ -243,7 +243,16 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                  int n_layers, const ExpertSource& es, PrefixOutput* prefix, std::vector<float>* logits, KvCache* kv,
                  int64_t pos0, Step35ExpertTier* tier, const std::vector<int>* layer_devices,
                  const std::vector<Step35ExpertTier*>* layer_tiers, std::string& err, ForwardWorkspace* workspace, const DeviceSample* sample = nullptr,
-                 basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr) {
+                 basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr, int layer_lo = 0, int layer_hi = -1,
+                 const std::vector<float>* in_hidden = nullptr, std::vector<float>* out_hidden = nullptr) {
+    // Stage slicing for the pipelined split: layers [layer_lo, layer_hi) run on their card, `in_hidden` seeds
+    // the first layer (skipping the embedding) and `out_hidden` captures the last layer's output (skipping the
+    // head). Defaults reproduce the whole forward.
+    if (layer_hi < 0) layer_hi = n_layers;
+    if (layer_lo < 0 || layer_hi > n_layers || layer_lo > layer_hi) {
+        err = "step35 forward: bad layer range";
+        return false;
+    }
     if (T <= 0 || T > kStep35MaxStep) {
         err = "step35 forward: T must be 1.." + std::to_string(kStep35MaxStep);
         return false;
@@ -315,7 +324,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
     }
     int32_t* host_ids_ptr = (int32_t*) pinned_ids.p;
     try {
-        int cur = dev_of(0);
+        int cur = dev_of(layer_lo);
         if (!ck(cudaSetDevice(cur), "device", err)) return false;
         Streams streams;
         cudaStream_t st = streams.get(cur);
@@ -342,38 +351,50 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
         };
         const auto name = [](int l, const char* suffix) { return "blk." + std::to_string(l) + "." + suffix; };
 
-        const DevTensor* emb = need("token_embd.weight");
-        if (!emb) return false;
-        if (!basalt::kernels::embed_type_supported(emb->type)) {
-            err = "step35 forward: unsupported token embedding type";
-            return false;
-        }
-
         Dev d_tokens, d_pos, x;
-        if (!alloc(d_tokens, (size_t) T * sizeof(int32_t), "tokens", err) ||
-            !alloc(d_pos, (size_t) T * 3 * sizeof(int32_t), "pos", err) ||
-            !alloc(x, (size_t) T * D * sizeof(float), "x", err))
-            return false;
-        if (!ck(cudaMemcpyAsync(d_tokens.p, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st), "tokens", err))
-            return false;
         std::vector<int32_t> pos((size_t) T * 3, 0);
         for (int t = 0; t < T; ++t) pos[(size_t) t * 3] = (int32_t) (pos0 + t);
-        if (!ck(cudaMemcpyAsync(d_pos.p, pos.data(), pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st), "pos", err))
+        if (in_hidden) {
+            // Stage continuation: the hidden rows arrive from the previous stage (one sync host copy).
+            if (in_hidden->size() != (size_t) T * D) {
+                err = "step35 forward: bad staged hidden size";
+                return false;
+            }
+            if (!alloc(x, (size_t) T * D * sizeof(float), "x staged", err) ||
+                !ck(cudaMemcpy(x.p, in_hidden->data(), (size_t) T * D * sizeof(float), cudaMemcpyHostToDevice),
+                    "staged hidden write", err))
+                return false;
+        } else {
+            const DevTensor* emb = need("token_embd.weight");
+            if (!emb) return false;
+            if (!basalt::kernels::embed_type_supported(emb->type)) {
+                err = "step35 forward: unsupported token embedding type";
+                return false;
+            }
+            if (!alloc(d_tokens, (size_t) T * sizeof(int32_t), "tokens", err) ||
+                !alloc(x, (size_t) T * D * sizeof(float), "x", err))
+                return false;
+            if (!ck(cudaMemcpyAsync(d_tokens.p, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st),
+                    "tokens", err))
+                return false;
+            basalt::kernels::iq_embed_rows(emb->type, emb->ptr, basalt::kernels::iq_row_bytes(emb->type, D),
+                                           (const int32_t*) d_tokens.p, T, D, (float*) x.p, st);
+            free_dev(d_tokens.p);   // the embedding was the only use of the token ids
+        }
+        if (!alloc(d_pos, (size_t) T * 3 * sizeof(int32_t), "pos", err) ||
+            !ck(cudaMemcpyAsync(d_pos.p, pos.data(), pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st),
+                "pos", err))
             return false;
 
-        basalt::kernels::iq_embed_rows(emb->type, emb->ptr, basalt::kernels::iq_row_bytes(emb->type, D),
-                                       (const int32_t*) d_tokens.p, T, D, (float*) x.p, st);
-        free_dev(d_tokens.p);   // the embedding was the only use of the token ids
-
         int max_nh = 0;
-        for (int l = 0; l < n_layers; ++l) max_nh = std::max(max_nh, p.geo.n_head[(size_t) l]);
+        for (int l = layer_lo; l < layer_hi; ++l) max_nh = std::max(max_nh, p.geo.n_head[(size_t) l]);
         Dev scratch;
         int scratch_dev = -1;
         // Attention runs in row groups of at most kStep35MmvqCols, so its scratch is sized for a group, not the step.
         const int attn_rows = std::min(T, kStep35MmvqCols);
         const int64_t scratch_cells = kv ? kv->cap + attn_rows : 0;
 
-        for (int l = 0; l < n_layers; ++l) {
+        for (int l = layer_lo; l < layer_hi; ++l) {
             const int dev = dev_of(l);
             if (dev != cur) {
                 // the layer split: the hidden rows cross to the next card
@@ -898,6 +919,17 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             }
         }
 
+        if (out_hidden) {
+            // Stage exit: capture the hidden rows for the next stage (sync copy, one per chunk).
+            out_hidden->assign((size_t) T * D, 0.0f);
+            if (!ck(cudaMemcpy(out_hidden->data(), x.p, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToHost),
+                    "stage hidden read", err))
+                return false;
+            const cudaError_t status = cudaStreamSynchronize(st);
+            prof.finish(streams, status);
+            return ck(status, "stage exit sync", err);
+        }
+
         if (!logits && !sample) {
             // Complete the KV writes before the next forward can reuse this workspace.
             const cudaError_t status = cudaStreamSynchronize(st);
@@ -1024,6 +1056,15 @@ bool ForwardWorkspace::reserve(int device, size_t bytes, std::string& err) {
     return true;
 }
 
+void ForwardWorkspace::release(int device) {
+    auto it = arenas_.find(device);
+    if (it == arenas_.end() || !it->second || !it->second->base) return;
+    core::OnDevice here(device);
+    cudaFree(it->second->base);
+    it->second->base = nullptr;
+    it->second->used = 0;
+}
+
 bool ForwardWorkspace::allocate(size_t bytes, void** out, std::string& err) {
     *out = nullptr;
     if (!bytes) return true;
@@ -1068,7 +1109,8 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   const uint8_t* experts_host, std::vector<float>& logits, std::string& err, Step35ExpertTier* tier,
                   const std::vector<int>* layer_devices,
                   const std::vector<Step35ExpertTier*>* layer_tiers,
-                  ForwardWorkspace* workspace, basalt::kernels::cpu::ExpertPool* cpu_pool) {
+                  ForwardWorkspace* workspace, basalt::kernels::cpu::ExpertPool* cpu_pool, int layer_lo, int layer_hi,
+                  const std::vector<float>* in_hidden, std::vector<float>* out_hidden) {
     if (!experts_host && !tier && !layer_tiers) {
         err = "step35 full: no experts";
         return false;
@@ -1076,7 +1118,7 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
     ExpertSource es;
     es.host = experts_host;
     return run_forward(p, dense, tokens, T, p.geo.n_layers, es, nullptr, &logits, nullptr, 0, tier, layer_devices,
-                       layer_tiers, err, workspace, nullptr, cpu_pool);
+                       layer_tiers, err, workspace, nullptr, cpu_pool, layer_lo, layer_hi, in_hidden, out_hidden);
 }
 
 bool kv_alloc(const Pack& p, int max_context, KvCache& kv, std::string& err,
@@ -1127,7 +1169,8 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   const std::vector<int>* layer_devices,
                   const std::vector<Step35ExpertTier*>* layer_tiers,
                   ForwardWorkspace* workspace, bool want_logits, const DeviceSample* sample,
-                  basalt::kernels::cpu::ExpertPool* cpu_pool) {
+                  basalt::kernels::cpu::ExpertPool* cpu_pool, int layer_lo, int layer_hi,
+                  const std::vector<float>* in_hidden, std::vector<float>* out_hidden) {
     if (!want_logits || sample) logits.clear();
     if (sample && T != 1) {
         err = "step35 step: device sampling requires one row";
@@ -1139,23 +1182,38 @@ bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, 
     }
     // A SWA layer reads the contiguous prompt path until its window wraps and the ring path after it. Split a step at
     // that boundary so a token's path depends on its absolute position only, never on how the caller chunked the prompt.
+    // The two sub-steps are independent token subsets (each embeds its own rows): staged hidden inputs/outputs are
+    // row-sliced per subset, never chained between sub-steps.
     if (kv.window > 0 && pos0 < kv.window && pos0 + T > kv.window) {
         const int first = (int) (kv.window - pos0);
-        std::vector<float> a, b;
+        const size_t Dd = 4096;
+        auto slice_in = [&](const std::vector<float>* h, int first_rows) {
+            if (!h) return std::vector<float>{};
+            return std::vector<float>(h->begin() + (size_t) first_rows * Dd, h->end());
+        };
+        const std::vector<float> in_b = in_hidden ? slice_in(in_hidden, first) : std::vector<float>{};
+        const std::vector<float> in_a = in_hidden
+            ? std::vector<float>(in_hidden->begin(), in_hidden->begin() + (size_t) first * Dd)
+            : std::vector<float>{};
+        std::vector<float> a, b, ha, hb;
         if (!forward_step(p, dense, kv, experts_host, tokens, first, pos0, a, err, tier, layer_devices, layer_tiers,
-                          workspace, want_logits, nullptr, cpu_pool))
+                          workspace, want_logits, nullptr, cpu_pool, layer_lo, layer_hi,
+                          in_hidden ? &in_a : nullptr, out_hidden ? &ha : nullptr))
             return false;
         if (!forward_step(p, dense, kv, experts_host, tokens + first, T - first, pos0 + first, b, err, tier,
-                          layer_devices, layer_tiers, workspace, want_logits, nullptr, cpu_pool))
+                          layer_devices, layer_tiers, workspace, want_logits, nullptr, cpu_pool, layer_lo, layer_hi,
+                          in_hidden ? &in_b : nullptr, out_hidden ? &hb : nullptr))
             return false;
         logits = std::move(a);
         logits.insert(logits.end(), b.begin(), b.end());
+        if (out_hidden) ha.insert(ha.end(), hb.begin(), hb.end()), *out_hidden = std::move(ha);
         return true;
     }
     ExpertSource es;
     es.host = experts_host;
-    return run_forward(p, dense, tokens, T, p.geo.n_layers, es, nullptr, want_logits && !sample ? &logits : nullptr, &kv,
-                       pos0, tier, layer_devices, layer_tiers, err, workspace, sample, cpu_pool);
+    return run_forward(p, dense, tokens, T, p.geo.n_layers, es, nullptr, want_logits && !sample ? &logits : nullptr,
+                       &kv, pos0, tier, layer_devices, layer_tiers, err, workspace, sample, cpu_pool, layer_lo,
+                       layer_hi, in_hidden, out_hidden);
 }
 
 }  // namespace basalt::models::step35

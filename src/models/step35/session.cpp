@@ -163,6 +163,9 @@ model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
         logits_rows_ = 0;
     }
     if (r.pos != pos_) return {model::Status::Error, "step35: prefill out of order"};
+    if (const char* p = std::getenv("BASALT_STEP35_PIPELINE"); p && p[0] == '1') {
+        if (auto res = prefill_pipelined(r); res) return *res;
+    }
     int done = 0;
     while (done < r.n_tokens) {
         const int n = std::min(chunk_rows(), r.n_tokens - done);
@@ -179,6 +182,145 @@ model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
             basalt::log::info("basalt step35", "prefill after callbacks T=%d wall_ms=%.3f", n, prefill_ms());
     }
     return {};
+}
+
+std::optional<model::Result> StepSession::prefill_pipelined(const model::PrefillRequest& r) {
+    // Applicability: exactly two cards with one contiguous layer boundary (the standard 2-card split),
+    // at least two chunks (nothing to overlap with one), and no single-row chunk (CPU-pool dispatch from
+    // two threads is unproven). Anything else falls through to the synchronous loop.
+    const int n_layers = model_.pack().geo.n_layers;
+    std::vector<int> devices;
+    for (int d : layer_devices_)
+        if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
+    if (devices.size() != 2) return std::nullopt;
+    const int d0 = layer_devices_[0], d1 = layer_devices_[(size_t) n_layers - 1];
+    int splitL = -1;
+    for (int l = 0; l < n_layers; ++l) {
+        const int d = layer_devices_[(size_t) l];
+        if (d != d0) {
+            splitL = l;
+            break;
+        }
+    }
+    if (splitL <= 0 || d1 == d0) return std::nullopt;
+    for (int l = splitL; l < n_layers; ++l)
+        if (layer_devices_[(size_t) l] != d1) return std::nullopt;
+    const int chunk = chunk_rows();
+    struct Chunk {
+        int done, n;
+    };
+    std::vector<Chunk> chunks;
+    for (int done = 0; done < r.n_tokens; done += chunk) {
+        const int n = std::min(chunk, r.n_tokens - done);
+        if (n <= 1) return std::nullopt;
+        chunks.push_back({done, n});
+    }
+    if (chunks.size() < 2) return std::nullopt;
+    std::string err;
+    // Sync-path reserve order (workspace_ arenas already exist from prepare; the tier already sized against them).
+    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_tier(err))
+        return model::Result{model::Status::Error, "step35: " + err};
+    const size_t arena = arena_bytes_for(chunk, model_.pack());
+    // Stage B gets the second card's arena out of workspace_ (released, then re-reserved by B's own workspace), so
+    // the total workspace footprint matches the synchronous path; stage A reuses workspace_ alone (B runs on its
+    // own instance, so no reset races). If the handoff cannot be made, fall through to sync.
+    ForwardWorkspace ws_b;
+    workspace_.release(d1);
+    if (!ws_b.reserve(d1, arena, err)) return std::nullopt;
+    // Stage-filtered tier tables: only the stage's layers, so begin_token/begin_layer state never crosses threads.
+    const auto stage_tiers = [&](int lo, int hi) {
+        std::vector<Step35ExpertTier*> t((size_t) n_layers, nullptr);
+        for (int l = lo; l < hi; ++l)
+            if (model_.pack().geo.is_moe(l)) t[(size_t) l] = model_.tier_for_device(layer_devices_[(size_t) l]);
+        return t;
+    };
+    const auto tiers_a = stage_tiers(0, splitL), tiers_b = stage_tiers(splitL, n_layers);
+    struct State {
+        std::mutex m;
+        std::condition_variable cv;
+        std::vector<int> a_done;   // 0 pending, 1 ok, -1 error
+        std::vector<float> hidden; // stage A outputs (concatenated per chunk below)
+        std::vector<std::vector<float>> hiddens;
+        std::vector<std::string> errs;
+        std::vector<float> logits;
+        bool stop = false;
+    };
+    auto state = std::make_shared<State>();
+    state->a_done.assign(chunks.size(), 0);
+    state->hiddens.resize(chunks.size());
+    state->errs.assign(chunks.size(), "");
+    const int nc = (int) chunks.size();
+    const bool last_want = true;  // prefill_chunk semantics: logits for the final chunk only (matches run_tokens)
+    std::thread thread_a([&, state] {
+        for (int i = 0; i < nc; ++i) {
+            if (state->stop) return;
+            std::vector<float> dummy;
+            std::string err;
+            // Stage A reuses workspace_: run_forward resets it per call, but only A's swaps land on card d0
+            // (KV-only path syncs before return, so the next stage call starts clean in stream order).
+            if (!forward_step(model_.pack(), model_.dense(), kv_, model_.experts().data(),
+                              r.tokens + chunks[(size_t) i].done, chunks[(size_t) i].n,
+                              r.pos + chunks[(size_t) i].done, dummy, err, model_.tier(), &layer_devices_,
+                              &tiers_a, &workspace_, /*want_logits=*/false, nullptr, model_.cpu_pool(), 0, splitL,
+                              nullptr, &state->hiddens[(size_t) i])) {
+                std::lock_guard<std::mutex> lk(state->m);
+                state->errs[(size_t) i] = err;
+                state->a_done[(size_t) i] = -1;
+                state->stop = true;
+                state->cv.notify_all();
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(state->m);
+                state->a_done[(size_t) i] = 1;
+            }
+            state->cv.notify_all();
+        }
+    });
+    std::thread thread_b([&, state] {
+        for (int i = 0; i < nc; ++i) {
+            {
+                std::unique_lock<std::mutex> lk(state->m);
+                state->cv.wait(lk, [&] { return state->stop || state->a_done[(size_t) i] != 0; });
+                if (state->stop) return;
+            }
+            std::string err;
+            if (!forward_step(model_.pack(), model_.dense(), kv_, model_.experts().data(),
+                              r.tokens + chunks[(size_t) i].done, chunks[(size_t) i].n,
+                              r.pos + chunks[(size_t) i].done, state->logits, err, model_.tier(),
+                              &layer_devices_, &tiers_b, &ws_b, /*want_logits=*/(i == nc - 1) && last_want, nullptr,
+                              model_.cpu_pool(), splitL, n_layers, &state->hiddens[(size_t) i], nullptr)) {
+                std::lock_guard<std::mutex> lk(state->m);
+                state->errs[(size_t) i] = err;
+                state->stop = true;
+                return;
+            }
+            // Engine progress callbacks from the worker thread (bench/serve callbacks are counters and flags).
+            if (r.progress) {
+                int done = 0;
+                for (int j = 0; j <= i; ++j) done += chunks[(size_t) j].n;
+                r.progress(done);
+            }
+            if (r.stop && r.stop()) {
+                std::lock_guard<std::mutex> lk(state->m);
+                state->stop = true;
+                state->errs[(size_t) i] = "step35: prefill stopped";
+                return;
+            }
+        }
+    });
+    thread_a.join();
+    thread_b.join();
+    for (int i = 0; i < nc; ++i)
+        if (!state->errs[(size_t) i].empty())
+            return model::Result{model::Status::Error, "step35: " + state->errs[(size_t) i]};
+    logits_ = std::move(state->logits);
+    logits_rows_ = logits_.size() / (size_t) model_.pack().geo.n_vocab;
+    logits_on_device_ = false;
+    pos_ = r.pos + r.n_tokens;
+    if (basalt::core::diagnostics().profile)
+        basalt::log::info("basalt step35", "prefill pipelined: %d chunks on 2 cards", nc);
+    return model::Result{};
 }
 
 model::Result StepSession::prepare_sampler(const model::DecodeRequest& r, int& hist_n) {
