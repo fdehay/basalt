@@ -13,6 +13,16 @@ measurement is not finished.
   settings (`BASALT_STEP35_TIER_PCT`, `BASALT_STEP35_TIER_LFU`); both change the result.
 - Report run-to-run spread before calling a small difference a win.
 
+## 2026-12-14 — checkpoint/restore + bench defaults (llama-swap usability)
+
+- Defaults: chunk 6144, CPU pool 12, promote on (env overrides). Conv measured 24.9 with flags; defaults now
+  reproduce that without env (conv bench recheck pending GPU availability — llama-swap session holds the cards).
+- `StepSession` implements `running_bytes/state/restored`, `save_cells/restore_cells` with ring-aware mapping
+  (positions→`pos % cap` bulk runs), card-split running state (main/peer regions), per-card copy streams.
+- `step35_restore_test`: save/scramble/restore/continue → **bitwise identical logits** vs the continuous run.
+- pp131k follow-up (F1) sharpened: decode spared from reclaim `n <= 8` + diag prints on workspace failures
+  (BASALT_STEP35_DIAG) — rerun the confirming pp131072 diag to identify the failing site.
+
 ## 2026-12-14 — pipeline-parallel split for grouped prefill (Q9.9) — **+49%/+64%**
 
 - Mechanism (`1984db456`): chunk k stage A on card 0 overlaps chunk k−1 stage B on card 1 (two worker chains,
