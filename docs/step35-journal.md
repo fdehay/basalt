@@ -13,6 +13,15 @@ measurement is not finished.
   settings (`BASALT_STEP35_TIER_PCT`, `BASALT_STEP35_TIER_LFU`); both change the result.
 - Report run-to-run spread before calling a small difference a win.
 
+## 2026-12-14 — peer mode: **not implemented** (decision, no code; Backlog 17 closed)
+
+Basalt's peer mode (main runs every layer, peers hold experts/prompt stages) reintroduces the single-card
+ceiling for Step35: peer leaves the second card's VRAM hosting (mostly idle) KV/workspace while the main card
+carries the whole 45-layer forward — the wall split mode removed. The 200k context works only because split
+spreads layers+KV over both cards; peer tier reads would also cross PCIe like host copies. Step35's adapter
+only declares split (`gpu_modes{0,2,0}`). The second card as extra tier storage is what split already gives
+(30 layers here + 15 there). Recorded in `design/step35-tasks.md` (Backlog 17).
+
 ## Rig
 
 2 x 16 GiB: RTX 5070 Ti (PCIe 3.0 **x16**, 300 W) + RTX 5060 Ti (PCIe 3.0 **x8**, 180 W),
