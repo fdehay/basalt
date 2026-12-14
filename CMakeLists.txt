@@ -2873,6 +2873,12 @@ target_include_directories(step35_longprompt_parity_test PRIVATE ${CMAKE_CURRENT
 target_link_libraries(step35_longprompt_parity_test PRIVATE model_step35 model_file kernels ${_gpu_runtime_target} warnings)
 basalt_gpu_test(NAME step35_longprompt_parity_test COMMAND step35_longprompt_parity_test)
 set_tests_properties(step35_longprompt_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# Step-3.7-Flash's conversation cells save/restore roundtrip (serve conversation cache enablement)
+add_executable(step35_restore_test tests/models/step35/restore_test.cpp)
+target_include_directories(step35_restore_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+target_link_libraries(step35_restore_test PRIVATE model_step35 model_file kernels ${_gpu_runtime_target} warnings)
+basalt_gpu_test(NAME step35_restore_test COMMAND step35_restore_test)
+set_tests_properties(step35_restore_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 # Step-3.7-Flash's adapter: tokenizer, special tokens and the deepseek-v3 pre-tokenizer
 add_executable(step35_adapter_test tests/models/step35/adapter_test.cpp)
 target_include_directories(step35_adapter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})

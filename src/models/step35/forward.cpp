@@ -1079,12 +1079,18 @@ bool ForwardWorkspace::allocate(size_t bytes, void** out, std::string& err) {
         slot->device = device;
         const cudaError_t status = cudaMalloc(&slot->base, slot->capacity);
         if (status != cudaSuccess) {
+            if (std::getenv("BASALT_STEP35_DIAG"))
+                std::fprintf(stderr, "step35 workspace diag: alloc device=%d capacity=%zu used=%zu\n", device,
+                             slot->capacity, slot->used);
             err = std::string("step35 workspace: ") + cudaGetErrorString(status);
             return false;
         }
     }
     const size_t offset = (slot->used + 255) & ~size_t(255);
     if (bytes > slot->capacity - offset) {
+        if (std::getenv("BASALT_STEP35_DIAG"))
+            std::fprintf(stderr, "step35 workspace diag: bump device=%d bytes=%zu offset=%zu capacity=%zu\n", device,
+                         bytes, offset, slot->capacity);
         err = "step35 workspace: forward scratch exhausted (need " + std::to_string(offset + bytes) +
                " bytes, limit " + std::to_string(slot->capacity) + ")";
         return false;

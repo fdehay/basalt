@@ -2,6 +2,8 @@
 #include "models/step35/session.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/conversation_buffer.hpp"
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
@@ -62,6 +64,12 @@ StepSession::~StepSession() {
     if (d_logits_) cudaFree(d_logits_);
     if (d_pick_) cudaFree(d_pick_);
     if (d_hist_) cudaFree(d_hist_);
+    for (auto& [device, st] : card_streams_) {
+        if (!st) continue;
+        core::OnDevice here(device);
+        cudaStreamSynchronize((cudaStream_t) st);
+        cudaStreamDestroy((cudaStream_t) st);
+    }
 }
 
 bool StepSession::ensure_kv(std::string& err) {
@@ -92,7 +100,11 @@ bool StepSession::ensure_tier(std::string& err) {
     return model_.ensure_tier(err);
 }
 
-bool StepSession::ensure_scratch(std::string& err) {
+bool StepSession::ensure_scratch(std::string& err, bool sync) {
+    return ensure_scratch_full(err, sync, true);
+}
+
+bool StepSession::ensure_scratch_full(std::string& err, bool sync, bool large) {
     // The arena is small enough to be allocated lazily, as before, so the expert tier still sizes itself from all of
     // free VRAM. Reserving it up front is only needed if a step's scratch would not fit in what the tier leaves.
     if (chunk_rows() <= 8) return true;
@@ -100,6 +112,24 @@ bool StepSession::ensure_scratch(std::string& err) {
     std::vector<int> devices;
     for (int d : layer_devices_)
         if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
+    const bool pipeline = std::getenv("BASALT_STEP35_PIPELINE") != nullptr;
+    if (pipeline && !sync) {
+        // Arm the pipeline at prepare (before the tier sizes): workspace_ keeps d0, stage-B owns d1.
+        if (!devices.empty() && !workspace_.reserve(devices[0], bytes, err)) return false;
+        for (size_t i = 1; i < devices.size(); ++i) {
+            workspace_.release(devices[i]);
+            if (!pipe_ws_b_.reserve(devices[i], bytes, err)) return false;
+        }
+        return true;
+    }
+    if (pipeline && !large) {
+        // Single-row forwards (decode) ride the default arena on the released card: their scratch is window-bound,
+        // not context- or chunk-sized, so the 320 MiB default suffices. No reclaim, no fresh block.
+        return true;
+    }
+    // Synchronous ownership (every forward the session runs alone in time): workspace_ owns every card.
+    // pipe_ws_b_ is idle whenever a synchronous forward runs, so its card hands back without overlap.
+    for (size_t i = 1; i < devices.size(); ++i) pipe_ws_b_.release(devices[i]);
     for (int d : devices)
         if (!workspace_.reserve(d, bytes, err)) return false;
     return true;
@@ -107,7 +137,8 @@ bool StepSession::ensure_scratch(std::string& err) {
 
 model::Result StepSession::prepare() {
     std::string err;
-    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err) || !ensure_tier(err))
+    // ensure_scratch(false) arms the pipeline ownership before the tier sizes (tier sees 1 arena per card).
+    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err, false) || !ensure_tier(err))
         return {model::Status::Error, "step35: " + err};
     return {};
 }
@@ -122,7 +153,7 @@ model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos,
     };
     {
         std::string err;
-        if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err) || !ensure_tier(err))
+        if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch_full(err, true, n > 8) || !ensure_tier(err))
             return {model::Status::Error, "step35: " + err};
         if (basalt::core::diagnostics().profile)
             basalt::log::info("basalt step35", "after ensure experts/kv/tier T=%d wall_ms=%.3f", n, elapsed_ms());
@@ -221,12 +252,11 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
     if (!ensure_kv(err) || !ensure_experts(err) || !ensure_tier(err))
         return model::Result{model::Status::Error, "step35: " + err};
     const size_t arena = arena_bytes_for(chunk, model_.pack());
-    // Stage B gets the second card's arena out of workspace_ (released, then re-reserved by B's own workspace), so
-    // the total workspace footprint matches the synchronous path; stage A reuses workspace_ alone (B runs on its
-    // own instance, so no reset races). If the handoff cannot be made, fall through to sync.
-    ForwardWorkspace ws_b;
+    // Stage B uses pipe_ws_b_ (armed at prepare, before the tier sized). If a synchronous forward reclaimed d1
+    // since (sequential engine dispatch, so this never overlaps), re-arm it here; if the arena does not fit,
+    // fall through to the synchronous loop rather than fail.
     workspace_.release(d1);
-    if (!ws_b.reserve(d1, arena, err)) return std::nullopt;
+    if (!pipe_ws_b_.reserve(d1, arena, err)) return std::nullopt;
     // Stage-filtered tier tables: only the stage's layers, so begin_token/begin_layer state never crosses threads.
     const auto stage_tiers = [&](int lo, int hi) {
         std::vector<Step35ExpertTier*> t((size_t) n_layers, nullptr);
@@ -288,7 +318,7 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
             if (!forward_step(model_.pack(), model_.dense(), kv_, model_.experts().data(),
                               r.tokens + chunks[(size_t) i].done, chunks[(size_t) i].n,
                               r.pos + chunks[(size_t) i].done, state->logits, err, model_.tier(),
-                              &layer_devices_, &tiers_b, &ws_b, /*want_logits=*/(i == nc - 1) && last_want, nullptr,
+                              &layer_devices_, &tiers_b, &pipe_ws_b_, /*want_logits=*/(i == nc - 1) && last_want, nullptr,
                               model_.cpu_pool(), splitL, n_layers, &state->hiddens[(size_t) i], nullptr)) {
                 std::lock_guard<std::mutex> lk(state->m);
                 state->errs[(size_t) i] = err;
@@ -321,6 +351,213 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
     if (basalt::core::diagnostics().profile)
         basalt::log::info("basalt step35", "prefill pipelined: %d chunks on 2 cards", nc);
     return model::Result{};
+}
+
+namespace {
+// Device buffer of one KV layer, in logical order: rows [0, rows] of the buffer (caller asserts rows valid), copied
+// to host in <= 2 contiguous runs (SWA rings store pos at slot pos % cap).
+bool copy_cells_out(void* dev, core::ConversationBuffer& host, size_t cell_bytes, int64_t rows, bool swa, int64_t cap,
+                    cudaStream_t st, std::string& err) {
+    const size_t bytes = (size_t) rows * cell_bytes;
+    host.resize(bytes);
+    const auto runs = swa ? std::vector<std::pair<int64_t, int64_t>>{
+                             {(rows > 0 ? ((rows - 1) % cap) + 1 : 0), rows}}  // last contiguous logical window edge
+                        : std::vector<std::pair<int64_t, int64_t>>{{0, rows}};
+    // Walk logical order in device-ring runs: from position max(0, rows - cap) to rows, slots are contiguous.
+    int64_t begin = swa && rows > cap ? rows - cap : 0;
+    for (int64_t pos = begin; pos < rows;) {
+        const int64_t slot = swa ? (pos % cap) : pos;
+        const int64_t run = swa ? std::min(rows, pos + (cap - slot)) - pos : rows - pos;
+        if (run <= 0) break;
+        const uint8_t* src = (const uint8_t*) dev + (size_t) slot * cell_bytes;
+        const size_t off = (size_t) (pos - begin) * cell_bytes;
+        if (!host.visit(off, (size_t) run * cell_bytes, [&](uint8_t* p, size_t n, size_t at) {
+                (void) at;
+                return cudaMemcpyAsync(p, src, n, cudaMemcpyDeviceToHost, st) == cudaSuccess;
+            })) {
+            err = "step35: saving cells";
+            return false;
+        }
+        pos += run;
+    }
+    // caller-visible rows count is `rows` logical cells at positions [rows - stored, rows): we copied the trailing
+    // window. For the ring case the earliest logical rows are genuinely gone downstream of may_save guards.
+    (void) runs;
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        err = "step35: cells sync";
+        return false;
+    }
+    return true;
+}
+
+bool copy_cells_in(void* dev, const core::ConversationBuffer& host, size_t cell_bytes, int64_t rows, bool swa,
+                   int64_t cap, cudaStream_t st, std::string& err) {
+    // Host rows are the logical rows [0, rows] as save_cells wrote (ring window aligned at the end).
+    int64_t begin = swa && rows > cap ? rows - cap : 0;
+    for (int64_t pos = begin; pos < rows;) {
+        const int64_t slot = swa ? (pos % cap) : pos;
+        const int64_t run = swa ? std::min(rows, pos + (cap - slot)) - pos : rows - pos;
+        if (run <= 0) break;
+        const size_t off = (size_t) (pos - begin) * cell_bytes;
+        uint8_t* dst = (uint8_t*) dev + (size_t) slot * cell_bytes;
+        const size_t bytes = (size_t) run * cell_bytes;
+        if (!host.visit(off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                (void) at;
+                return cudaMemcpyAsync(dst, p, n, cudaMemcpyHostToDevice, st) == cudaSuccess;
+            })) {
+            err = "step35: restoring cells";
+            return false;
+        }
+        pos += run;
+    }
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        err = "step35: cells sync";
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
+model::Result StepSession::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (kv_.k.empty() || (int64_t) kv_.k.size() != model_.pack().geo.n_layers)
+        return {model::Status::Error, "step35: save before KV allocation"};
+    const std::string err_ref;
+    for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
+        if (!kv_.k[(size_t) l]) continue;
+        const int64_t rows = layer_cells(l, positions);
+        if (rows <= 0) continue;
+        if (positions > pos_) return {model::Status::Error, "step35: cells past the session position"};
+        core::ConversationKv e;
+        e.format = 1;  // our fp16 cell store; restore checks it back
+        e.cells = rows;
+        e.heads = model_.pack().geo.n_head_kv[(size_t) l];
+        e.head_dim = model_.pack().geo.head_dim;
+        e.page_size = 1;
+        e.pooled_rows = 0;
+        e.idx_dim = 0;
+        const bool swa = model_.pack().geo.is_swa[(size_t) l];
+        const size_t cb = layer_cell_bytes(l);
+        const int64_t cap = swa ? kv_.cap : 0;
+        const int d = kv_.device.empty() ? 0 : kv_.device[(size_t) l];
+        std::string err;
+        {
+            core::OnDevice here(d);
+            if (!copy_cells_out(kv_.k[(size_t) l], e.k, cb, rows, swa, cap,
+                                (cudaStream_t) card_stream(d), err) ||
+                !copy_cells_out(kv_.v[(size_t) l], e.v, cb, rows, swa, cap,
+                                (cudaStream_t) card_stream(d), err))
+                return {model::Status::Error, err.empty() ? err_ref : err};
+        }
+        kv.push_back(std::move(e));
+    }
+    return {};
+}
+
+model::Result StepSession::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (kv_.k.empty() || (int64_t) kv_.k.size() != model_.pack().geo.n_layers)
+        return {model::Status::Error, "step35: restore before KV allocation"};
+    size_t idx = 0;
+    std::string err;
+    for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
+        if (!kv_.k[(size_t) l]) continue;
+        const int64_t rows = layer_cells(l, positions);
+        if (rows <= 0) continue;
+        if (idx >= kv.size()) return {model::Status::Error, "step35: checkpoint carries too few caches"};
+        const auto& e = kv[idx++];
+        if (e.format != 1 || e.head_dim != model_.pack().geo.head_dim)
+            return {model::Status::Error, "step35: a parked conversation has other caches"};
+        if ((int64_t) (e.k.size() / std::max<size_t>(layer_cell_bytes(l), 1)) != rows)
+            return {model::Status::Error, "step35: a parked conversation has other caches"};
+        const bool swa = model_.pack().geo.is_swa[(size_t) l];
+        const size_t cb = layer_cell_bytes(l);
+        const int64_t cap = swa ? kv_.cap : 0;
+        const int d = kv_.device.empty() ? 0 : kv_.device[(size_t) l];
+        {
+            core::OnDevice here(d);
+            if (!copy_cells_in(kv_.k[(size_t) l], e.k, cb, rows, swa, cap,
+                               (cudaStream_t) card_stream(d), err) ||
+                !copy_cells_in(kv_.v[(size_t) l], e.v, cb, rows, swa, cap,
+                               (cudaStream_t) card_stream(d), err))
+                return {model::Status::Error, err};
+        }
+    }
+    if (idx != kv.size()) return {model::Status::Error, "step35: checkpoint carries too many caches"};
+    pos_ = positions;
+    logits_rows_ = 0;
+    return {};
+}
+
+void* StepSession::card_stream(int device) {
+    auto it = card_streams_.find(device);
+    if (it != card_streams_.end() && it->second) return it->second;
+    core::OnDevice here(device);
+    cudaStream_t st = nullptr;
+    if (cudaStreamCreate(&st) != cudaSuccess || !st) return nullptr;
+    card_streams_[device] = st;
+    return st;
+}
+
+size_t StepSession::running_bytes() const {
+    size_t n = 0;
+    for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
+        if (!kv_.k.empty() && kv_.k[(size_t) l]) {
+            const int cells = model_.pack().geo.is_swa[(size_t) l] ? kv_.cap : kv_.max_context;
+            n += layer_cell_bytes(l) * (size_t) cells * 2;
+        }
+    }
+    return n;
+}
+
+model::Result StepSession::running_state(int64_t pos, bool save, core::RunningState& s) {
+    (void) save;
+    if (kv_.k.empty() || (int64_t) kv_.k.size() != model_.pack().geo.n_layers)
+        return {model::Status::NotImplemented, "step35: KV not allocated yet"};
+    if (pos > pos_) return {model::Status::Error, "step35: checkpoint past the session position"};
+    // Whole KV cell buffers per layer, split by card exactly as the forward does (regions byte value = the layer's
+    // whole cells buffer, the layout checkpoint_transfer copies verbatim).
+    std::vector<core::DeviceRegion> main, peer;
+    int d0 = -1, d1 = -1;
+    for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
+        if (!kv_.k[(size_t) l]) continue;
+        const int cells = model_.pack().geo.is_swa[(size_t) l] ? kv_.cap : kv_.max_context;
+        const size_t row = layer_cell_bytes(l);
+        core::DeviceRegion k{kv_.k[(size_t) l], (size_t) cells * row};
+        core::DeviceRegion v{kv_.v[(size_t) l], (size_t) cells * row};
+        const int d = kv_.device.empty() ? 0 : kv_.device[(size_t) l];
+        if (d1 >= 0 && d == d1) {
+            peer.push_back(k);
+            peer.push_back(v);
+        } else {
+            if (d0 < 0) d0 = d;
+            else if (d != d0 && d1 < 0) d1 = d;
+            main.push_back(k);
+            main.push_back(v);
+        }
+    }
+    s.regions = std::move(main);
+    s.peer_regions = std::move(peer);
+    s.peer_device = d1;
+    s.stream = card_stream(d0 >= 0 ? d0 : 0);
+    s.peer_stream = d1 >= 0 ? card_stream(d1) : nullptr;
+    return {};
+}
+
+model::Result StepSession::running_restored(int64_t pos, const uint8_t* head) {
+    (void) head;
+    pos_ = pos;
+    logits_rows_ = 0;
+    return {};
+}
+
+size_t StepSession::cells_bytes(int64_t positions) const {
+    size_t n = 0;
+    for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
+        const int64_t rows = layer_cells(l, positions);
+        if (rows <= 0) continue;
+        n += (size_t) rows * layer_cell_bytes(l) * 2;
+        if (!model_.pack().geo.is_swa[(size_t) l] && positions > kv_.max_context) return 0;
+    }
+    return n;
 }
 
 model::Result StepSession::prepare_sampler(const model::DecodeRequest& r, int& hist_n) {

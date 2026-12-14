@@ -128,7 +128,7 @@ bool StepModel::ensure_experts(std::string& err) {
 bool StepModel::ensure_tier(std::string& err) {
     if (!ensure_experts(err)) return false;
     if (!cpu_pool_) {
-        int workers = 0;
+        int workers = 12;  // measured optimum across every pack (journal pool sweep); env overrides (0 disables)
         if (const char* e = std::getenv("BASALT_STEP35_CPU_POOL")) workers = std::atoi(e);
         if (workers > 0) {
             cpu_pool_ = std::make_unique<basalt::kernels::cpu::ExpertPool>(workers);
