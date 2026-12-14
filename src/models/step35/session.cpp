@@ -88,6 +88,7 @@ StepSession::~StepSession() {
     if (d_tid_) cudaFree(d_tid_);
     if (d_dtoks_) cudaFree(d_dtoks_);
     if (d_dconfs_) cudaFree(d_dconfs_);
+    if (draft_stream_) cudaStreamDestroy((cudaStream_t) draft_stream_);
 }
 
 bool StepSession::ensure_kv(std::string& err) {
@@ -388,28 +389,27 @@ model::Result StepSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (last_hidden_.empty()) return {model::Status::NotImplemented, "step35: no hidden state for drafting"};
     const int D = model_.pack().geo.n_embd;
     core::OnDevice here(0);
-    cudaStream_t st = nullptr;
-    cudaStreamCreate(&st);
+    if (!draft_stream_) {
+        if (cudaStreamCreate((cudaStream_t*) &draft_stream_) != cudaSuccess)
+            return {model::Status::Error, "step35: draft stream"};
+    }
+    cudaStream_t st = (cudaStream_t) draft_stream_;
     draft_toks_.assign((size_t) draft_->n_predict, -1);
     draft_conf_.assign((size_t) draft_->n_predict, 0.0f);
     const int count = std::min({n, spec_len_, draft_->n_predict});
     // Device-resident chain: hidden + anchor up, three blocks + argmax/conf on device, one copy down.
     if (cudaMemcpyAsync(d_h_, last_hidden_.data(), (size_t) D * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaMemcpyAsync(d_tid_, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
-        cudaStreamDestroy(st);
         return {model::Status::Error, "step35: draft upload"};
     }
     if (!mtp_draft_chain(*draft_, (const float*) d_h_, d_tid_, pos, count, (int32_t*) d_dtoks_, (float*) d_dconfs_, st,
                          err)) {
-        cudaStreamDestroy(st);
         return {model::Status::Error, "step35: " + err};
     }
     if (cudaMemcpy(draft_toks_.data(), d_dtoks_, (size_t) count * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
         cudaMemcpy(draft_conf_.data(), d_dconfs_, (size_t) count * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        cudaStreamDestroy(st);
         return {model::Status::Error, "step35: draft chain readback"};
     }
-    cudaStreamDestroy(st);
     if (draft_hook_ && *draft_hook_) (*draft_hook_)();
     return {};
 }

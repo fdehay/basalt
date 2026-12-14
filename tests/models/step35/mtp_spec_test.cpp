@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -133,25 +134,50 @@ int main(int argc, char** argv) {
         return 1;
     }
     // NOTE: the tier sizes itself from the spec session's prepare (draft weights must come first).
+    const char* mode_env = std::getenv("BASALT_SPEC_TEST_MODE");
+    const std::string mode = mode_env ? mode_env : "spec";  // "spec": determinism+acceptance; "plain": baseline
     std::vector<int32_t> toks;
     for (int i = 0; i < 16; ++i) toks.push_back((int32_t) ((i * 37) % 50000));
-    std::vector<int32_t> plain, spec, spec2;
-    int a0 = 0, d0 = 0, a1 = 0, d1 = 0, a2 = 0, d2 = 0;
-    // Spec session first: its prepare loads the draft before the shared tier sizes itself.
+    std::vector<int32_t> plain, spec, spec2, warm;
+    int a0 = 0, d0 = 0, a1 = 0, d1 = 0, a2 = 0, d2 = 0, aw = 0, dw = 0;
+    if (mode == "plain") {
+        if (!run_session(model, pack, 0, toks, warm, aw, dw)) {
+            std::printf("step35 mtp spec test: FAILED (warmup)\n");
+            return 1;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!run_session(model, pack, 0, toks, plain, a0, d0)) {
+            std::printf("step35 mtp spec test: FAILED (run)\n");
+            return 1;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::printf("plain: %zu tokens in %.0f ms = %.1f tok/s\n", plain.size(), ms,
+                    1000.0 * (double) plain.size() / ms);
+        std::printf("step35 mtp spec test (plain mode): done\n");
+        return 0;
+    }
+    // Warmup run (fills the shared tier; must be spec so the draft loads before the tier sizes) untimed.
+    if (!run_session(model, pack, 3, toks, warm, aw, dw)) {
+        std::printf("step35 mtp spec test: FAILED (warmup)\n");
+        return 1;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const bool rok = run_session(model, pack, 3, toks, spec, a1, d1) && run_session(model, pack, 3, toks, spec2, a2, d2);
     const auto t1 = std::chrono::steady_clock::now();
     const double spec_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    const bool pok = rok && run_session(model, pack, 0, toks, plain, a0, d0);
     const auto t2 = std::chrono::steady_clock::now();
-    const double plain_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    const double plain_ms = 0;  // plain baseline comes from a separate process (draft VRAM tax is real)
+    (void) plain;
+    (void) a0;
+    (void) d0;
+    const bool pok = rok;
     if (!pok) {
         std::printf("step35 mtp spec test: FAILED (run)\n");
         return 1;
     }
-    std::printf("spec: %zu tokens in %.0f ms = %.1f tok/s (plain: %zu in %.0f ms = %.1f tok/s)\n", spec.size(),
-                spec_ms / 2, 2000.0 * (double) spec.size() / spec_ms, plain.size(), plain_ms,
-                1000.0 * (double) plain.size() / plain_ms);
+    std::printf("spec: %zu tokens in %.0f ms = %.1f tok/s\n", spec.size(), spec_ms / 2,
+                2000.0 * (double) spec.size() / spec_ms);
     // Spec verify windows run the grouped kernel (T>1) while plain rows run per-pair: grouped-vs-per-pair rounding
     // is fork-gap order by design, and any borderline argmax flip cascades autoregressively - so stream equality
     // vs plain is NOT the gate. Gates: (1) spec runs are bitwise deterministic, (2) acceptance is high.
