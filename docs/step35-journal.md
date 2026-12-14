@@ -72,6 +72,14 @@ Intended PR pack ladder: UD-Q2_K_XL (small/fast, if quality holds) / Q3_K_M (pub
 
 ---
 
+## 2026-12-14 — MTP production A/B: **spec is 14% SLOWER** (branch `step35-mtp`)
+
+Fair two-process runs (warmed, `BASALT_STEP35_CPU_POOL=12`, `BASALT_STEP35_CHUNK=512`, ctx 4096):
+plain (no draft, full tier) **15.7 tok/s** vs spec (draft resident, smaller tier) **13.5 tok/s**. Acceptance
+95.1% (drafts are great) but verify windows (T=4 grouped, no CPU pool, tier copies) cost more than the 3.9
+saved single forwards, and draft VRAM residency costs ~10% of plain. Persistent draft stream already applied.
+MTP stays parked on `step35-mtp` until verify costs less (pool-verify for T>1, or a larger tier). Not merged.
+
 ## 2026-12-13 — MTP increments 3b+3c (branch `step35-mtp`): **session speculative decode works**
 
 - Hidden exposure (`640d0efa7`): `forward_step/full` take optional hidden rows (residual stream, pre norm, main
