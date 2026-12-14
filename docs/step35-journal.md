@@ -13,6 +13,16 @@ measurement is not finished.
   settings (`BASALT_STEP35_TIER_PCT`, `BASALT_STEP35_TIER_LFU`); both change the result.
 - Report run-to-run spread before calling a small difference a win.
 
+## 2026-12-14 — prefill ping-pong profile (Q9.9 pipeline split decision)
+
+pp16384 on Q4_K_S (129.6–129.9 tok/s, chunk 6144, split 2,1), 10 Hz nvidia-smi sampling over the prefill window:
+**exactly one GPU busy in 97% of samples; GPU0 idle 47%, GPU1 idle 50%** — pure producer/consumer ping-pong,
+as visible on nvidia-smi. Tier copies ruled out as the cause: 6.05M hits vs 47k misses (99.2% hit rate,
+~430 GB ≈ 3.1 GB/s average, far under PCIe). Prefill time is half-forward + sync-back-to-back with the idle
+card waiting. Pipeline theory (45-layer work, overlap chunk N+1 first half with chunk N second half): wall goes
+from T1+T2 to max(T1,T2)+ε, ≈ +50–90%. **Decision: pipeline-parallel split is worth building (Q9.9).**
+Design first; profiling numbers above are the gate.
+
 ## 2026-12-14 — peer mode: **not implemented** (decision, no code; Backlog 17 closed)
 
 Basalt's peer mode (main runs every layer, peers hold experts/prompt stages) reintroduces the single-card
