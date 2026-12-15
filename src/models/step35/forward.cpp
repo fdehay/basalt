@@ -452,17 +452,21 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             const DevTensor* ffn_norm = need(name(l, "ffn_norm.weight"));
             if (!attn_norm || !wq || !wk || !wv || !wg || !wo || !qn || !kn || !ffn_norm) return false;
 
+            // Attention, token-sliced at 512 rows like the MoE below: qkv/gate/out buffers stay slice-sized,
+            // and each row's attention is computed exactly as one row at a time. Quantization is per-row and
+            // the mmvq/gate kernels are row-local, so slicing is bitwise vs the full-T path.
             Dev xn, q, k, v, qo, kc, vc, attn, gate, attn_out, xq, xq2;
-            if (!alloc(xn, (size_t) T * D * sizeof(float), "xn", err) ||
-                !alloc(q, (size_t) T * qdim * sizeof(float), "q", err) ||
-                !alloc(k, (size_t) T * kvdim * sizeof(float), "k", err) ||
-                !alloc(v, (size_t) T * kvdim * sizeof(float), "v", err) ||
-                !alloc(qo, (size_t) T * qdim * sizeof(float), "qo", err) ||
-                !alloc(attn, (size_t) T * qdim * sizeof(float), "attn", err) ||
-                !alloc(gate, (size_t) T * nh * sizeof(float), "gate", err) ||
-                !alloc(attn_out, (size_t) T * D * sizeof(float), "attn_out", err) ||
-                !alloc(xq, q8_1_bytes_rows(D, T), "xq", err) ||
-                !alloc(xq2, q8_1_bytes_rows(qdim, T), "xq2", err))
+            const int SLICE = 512;
+            if (!alloc(xn, (size_t) SLICE * D * sizeof(float), "xn", err) ||
+                !alloc(q, (size_t) SLICE * qdim * sizeof(float), "q", err) ||
+                !alloc(k, (size_t) SLICE * kvdim * sizeof(float), "k", err) ||
+                !alloc(v, (size_t) SLICE * kvdim * sizeof(float), "v", err) ||
+                !alloc(qo, (size_t) SLICE * qdim * sizeof(float), "qo", err) ||
+                !alloc(attn, (size_t) SLICE * qdim * sizeof(float), "attn", err) ||
+                !alloc(gate, (size_t) SLICE * nh * sizeof(float), "gate", err) ||
+                !alloc(attn_out, (size_t) SLICE * D * sizeof(float), "attn_out", err) ||
+                !alloc(xq, q8_1_bytes_rows(D, SLICE), "xq", err) ||
+                !alloc(xq2, q8_1_bytes_rows(qdim, SLICE), "xq2", err))
                 return false;
             if (!kv && (!alloc(kc, (size_t) T * kvdim * sizeof(uint16_t), "kc", err) ||
                         !alloc(vc, (size_t) T * kvdim * sizeof(uint16_t), "vc", err)))
@@ -470,47 +474,41 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             uint16_t* kc_ptr = kv ? (uint16_t*) kv->k[(size_t) l] : (uint16_t*) kc.p;
             uint16_t* vc_ptr = kv ? (uint16_t*) kv->v[(size_t) l] : (uint16_t*) vc.p;
 
-            prof.begin(0, st);
-            basalt::kernels::rms_norm_rows((const float*) x.p, (const float*) attn_norm->ptr, (float*) xn.p, T, D,
-                                           p.geo.rms_eps, st);
-            quantize_rows((const float*) xn.p, xq.p, D, T, st);
-            mmvq_rows(wq->type, wq->ptr, xq.p, (float*) q.p, D, qdim, T, st);
-            mmvq_rows(wk->type, wk->ptr, xq.p, (float*) k.p, D, kvdim, T, st);
-            mmvq_rows(wv->type, wv->ptr, xq.p, (float*) v.p, D, kvdim, T, st);
-            mmvq_rows(wg->type, wg->ptr, xq.p, (float*) gate.p, D, nh, T, st);
-
             basalt::kernels::RopeSpec rope;
             rope.rot = swa ? 128 : 64;
             rope.theta = swa ? p.geo.rope_base_swa : p.geo.rope_base_full;
-            // Attention runs in row groups of at most kStep35MmvqCols. Its scratch scales with the rows, and a group's
-            // own K/V writes never overwrite cells that group's attention reads, so a wide step needs neither a bigger
-            // ring nor a bigger arena. Each row's attention is computed exactly as it was one step at a time.
-            for (int r0 = 0; r0 < T; r0 += kStep35MmvqCols) {
-                const int n = std::min(kStep35MmvqCols, T - r0);
-                const int64_t gpos = pos0 + r0;
-                float* qo_g = (float*) qo.p + (size_t) r0 * (size_t) qdim;
-                float* attn_g = (float*) attn.p + (size_t) r0 * (size_t) qdim;
-                basalt::kernels::attn_qk_prepare((const float*) q.p + (size_t) r0 * (size_t) qdim,
-                                                 (const float*) k.p + (size_t) r0 * (size_t) kvdim,
-                                                 (const float*) v.p + (size_t) r0 * (size_t) kvdim,
-                                                 (const float*) qn->ptr, (const float*) kn->ptr, p.geo.rms_eps, rope,
-                                                 (const int32_t*) d_pos.p + (size_t) r0 * 3, n, nh, nkv, qo_g, kc_ptr,
-                                                 vc_ptr, gpos, st, HD, false, kv && swa ? kv->cap : 0);
+            prof.begin(0, st);
+            for (int a0 = 0; a0 < T; a0 += SLICE) {
+                const int n = std::min(SLICE, T - a0);
+                const int64_t gpos = pos0 + a0;
+                float* x_t = (float*) x.p + (size_t) a0 * (size_t) D;
+                basalt::kernels::rms_norm_rows(x_t, (const float*) attn_norm->ptr, (float*) xn.p, n, D,
+                                               p.geo.rms_eps, st);
+                quantize_rows((const float*) xn.p, xq.p, D, n, st);
+                mmvq_rows(wq->type, wq->ptr, xq.p, (float*) q.p, D, qdim, n, st);
+                mmvq_rows(wk->type, wk->ptr, xq.p, (float*) k.p, D, kvdim, n, st);
+                mmvq_rows(wv->type, wv->ptr, xq.p, (float*) v.p, D, kvdim, n, st);
+                mmvq_rows(wg->type, wg->ptr, xq.p, (float*) gate.p, D, nh, n, st);
+                basalt::kernels::attn_qk_prepare((const float*) q.p, (const float*) k.p, (const float*) v.p,
+                                                 (const float*) qn->ptr, (const float*) kn->ptr, p.geo.rms_eps,
+                                                 rope, (const int32_t*) d_pos.p + (size_t) a0 * 3, n, nh, nkv,
+                                                 (float*) qo.p, kc_ptr, vc_ptr, gpos, st, HD, false,
+                                                 kv && swa ? kv->cap : 0);
+                float* attn_g = (float*) attn.p;
                 if (kv && swa && gpos + n > kv->window) {
-                    // the ring wraps (or the window's low bound cuts the cache): the window kernel reads it
-                    basalt::kernels::gqa_window_attn(qo_g, kc_ptr, vc_ptr, nh, nkv, HD, gpos, n, gpos + n, kv->window,
-                                                     kv->cap, (float*) scratch.p, scratch_cells, attn_g, st, false, {},
-                                                     0, true);
+                    basalt::kernels::gqa_window_attn((float*) qo.p, kc_ptr, vc_ptr, nh, nkv, HD, gpos, n, gpos + n,
+                                                     kv->window, kv->cap, (float*) scratch.p, scratch_cells,
+                                                     attn_g, st, false, {}, 0, true);
                 } else {
-                    // the whole visible range is contiguous from cell 0 (a full layer, or a SWA layer before its wrap)
-                    basalt::kernels::gqa_prompt_attn(qo_g, kc_ptr, vc_ptr, nh, nkv, gpos, n, attn_g, st, {}, nullptr, 0,
-                                                     {}, HD);
+                    basalt::kernels::gqa_prompt_attn((float*) qo.p, kc_ptr, vc_ptr, nh, nkv, gpos, n, attn_g, st,
+                                                     {}, nullptr, 0, {}, HD);
                 }
+                kernels::head_gate_scale((float*) attn.p, (const float*) gate.p, n, nh, HD, st);
+                quantize_rows((const float*) attn.p, xq2.p, qdim, n, st);
+                mmvq_rows(wo->type, wo->ptr, xq2.p, (float*) attn_out.p, qdim, D, n, st);
+                basalt::kernels::add_inplace((float*) x.p + (size_t) a0 * (size_t) D, (const float*) attn_out.p,
+                                             (int64_t) n * D, st);
             }
-            kernels::head_gate_scale((float*) attn.p, (const float*) gate.p, T, nh, HD, st);
-            quantize_rows((const float*) attn.p, xq2.p, qdim, T, st);
-            mmvq_rows(wo->type, wo->ptr, xq2.p, (float*) attn_out.p, qdim, D, T, st);
-            basalt::kernels::add_inplace((float*) x.p, (const float*) attn_out.p, (int64_t) T * D, st);
 
             if (!p.geo.is_moe(l)) {
                 const DevTensor* wgate = need(name(l, "ffn_gate.weight"));

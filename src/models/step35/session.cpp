@@ -42,8 +42,12 @@ size_t arena_bytes_for(int rows, const Pack& p) {
     const auto f = [&](int64_t n) { return (size_t) (T * n * 4); };  // fp32 rows
     const auto q8 = [&](int64_t cols) { return (size_t) (T * (cols / 32) * 36); };  // Q8_1 rows
     const int64_t FF = p.geo.n_ff_exp, K = p.geo.n_used;
-    const int64_t S = 512;  // MoE compute is token-sliced at 512 rows inside the forward (see forward.cpp)
-    size_t attn = f(D) + f(D) + 3 * f(qdim) + 2 * f(kvdim) + f(D) + q8(D) + q8(qdim) + f(96);
+    const int64_t S = 512;  // MoE + attention compute are token-sliced at 512 rows inside the forward (see forward.cpp)
+    // Attention transient is slice-sized (C3); only the no-KV bench path keeps full-T kc/vc buffers.
+    size_t attn = (size_t) (S * D * 4) + (size_t) (S * D * 4) + 3 * (size_t) (S * qdim * 4) +
+                  2 * (size_t) (S * kvdim * 4) + (size_t) (S * D * 4) + (size_t) (S * (D / 32) * 36) +
+                  (size_t) (S * (qdim / 32) * 36) + (size_t) (S * 96 * 4);
+    attn += (size_t) (T * kvdim * 2 * 2);  // kc/vc for the no-cache (bench/reference) path only; session KV passes kv != null
     size_t moe = f(288) + 2 * f(FF) + q8(FF) + 2 * f(D) + f(FF) + (size_t) (S * K * D * 4) +
                  (size_t) (S * K * FF * 4 * 2) + q8(FF);  // slice-sized grouped y_entries + acc/probs scratch
     size_t peak = f(D) + attn + moe;  // x persists over the whole forward
