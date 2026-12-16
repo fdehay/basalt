@@ -22,6 +22,9 @@ public:
     model::Result decode_window(const model::DecodeRequest& r) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prepare() override;
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& count,
+                               model::ImageGrid& grid) override;
+    model::Result prefill_embeddings(const float* rows, int count, int64_t pos, model::ImageGrid grid) override;
     int prefill_window_rows() const override { return 8; }
     int prefill_beside_rows() const override { return 8; }
     // The MTP/NextN sidecar is packed, but there is no Step35 drafter yet: one-row windows, no speculative decoding.
@@ -62,7 +65,7 @@ private:
     bool ensure_scratch_full(std::string& err, bool sync, bool large);
     bool ensure_tier(std::string& err);
     model::Result run_tokens(const int32_t* tokens, int n, int64_t pos, bool want_logits = true,
-                             const DeviceSample* sample = nullptr);
+                              const DeviceSample* sample = nullptr, const std::vector<float>* embeddings = nullptr);
     /// Pipelined prefill (BASALT_STEP35_PIPELINE): chunk k stage A (card 0) overlaps chunk k-1 stage B (card 1).
     /// Returns nullopt to fall through to the synchronous loop. See design/step35-pipeline-design.md.
     std::optional<model::Result> prefill_pipelined(const model::PrefillRequest& r);

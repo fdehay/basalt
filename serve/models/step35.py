@@ -18,6 +18,7 @@ does not end a turn.
 from __future__ import annotations
 
 import json
+import struct
 import re
 
 from serve import frontend
@@ -379,6 +380,53 @@ class Step35(Dialect):
     call_newlines = 0
     image_pad = IMAGE
     image_start = ""
+
+    def expand_image_records(self, ids, counts, tok, path):
+        """Expand Step3VL tiles into separate embedding runs with the model's framing tokens."""
+        record = struct.Struct("<5i")
+
+        def special(text):
+            value = tok.encode(text, parse_special=True)
+            if len(value) != 1:
+                raise ValueError(f"Step35 vision requires the {text} token")
+            return value[0]
+
+        pad, overview_start, overview_end, tile_start, tile_end, newline = map(
+            special, (IMAGE, "<im_start>", "<im_end>", "<patch_start>", "<patch_end>", "<patch_newline>"))
+        output, blocks = [], []
+        with open(path, "rb") as source:
+            sizes = iter(counts)
+            for token in ids:
+                if token != pad:
+                    output.append(token)
+                    continue
+                count = next(sizes, None)
+                header = source.read(record.size)
+                if count is None or len(header) != record.size:
+                    raise ValueError("the prompt and its images do not match")
+                magic, rows, nx, ny, width = record.unpack(header)
+                tiles = nx * ny
+                if (magic != 0x31455653 or rows != count or width != 4096 or nx < 0 or ny < 0 or
+                        (nx == 0) != (ny == 0) or rows != 169 + 81 * tiles):
+                    raise ValueError("invalid Step35 image embeddings")
+                for i in range(tiles + 1):
+                    overview = i == tiles
+                    edge = 13 if overview else 9
+                    n = edge * edge
+                    data = source.read(n * width * 4)
+                    if len(data) != n * width * 4:
+                        raise ValueError("short Step35 image embeddings")
+                    blocks.extend((record.pack(magic, n, edge, edge, width), data))
+                    output.append(overview_start if overview else tile_start)
+                    output.extend([pad] * n)
+                    output.append(overview_end if overview else tile_end)
+                    if not overview and (i + 1) % nx == 0 and i + 1 < tiles:
+                        output.append(newline)
+            if next(sizes, None) is not None or source.read(1):
+                raise ValueError("the prompt and its images do not match")
+        with open(path, "wb") as target:
+            target.writelines(blocks)
+        return output
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 

@@ -17,6 +17,133 @@
 
 namespace basalt::vision {
 
+Step3VLSlices step3vl_slices(Size source, int overview_size, int longest_edge) {
+    if (source.w <= 0 || source.h <= 0 || overview_size <= 0) return {};
+    constexpr int crop = 504;
+    constexpr float wide_aspect = 4.0f;
+    if (longest_edge <= 0) longest_edge = 3024;
+    Step3VLSlices plan;
+    plan.padded = source;
+    const int long_side = std::max(source.w, source.h);
+    const int short_side = std::min(source.w, source.h);
+    const float aspect = (float) source.w / source.h;
+    if (short_side < 32 && (aspect > wide_aspect || aspect < 1.f / wide_aspect))
+        plan.padded = {long_side, long_side};
+    plan.prepared = plan.padded;
+    const int padded_long = std::max(plan.padded.w, plan.padded.h);
+    if (padded_long > longest_edge) {
+        const float scale = (float) longest_edge / padded_long;
+        plan.prepared = {std::max(1, (int) std::floor(plan.padded.w * scale)),
+                         std::max(1, (int) std::floor(plan.padded.h * scale))};
+    }
+    plan.overview = {overview_size, overview_size};
+    const int longer = std::max(plan.prepared.w, plan.prepared.h);
+    const int shorter = std::min(plan.prepared.w, plan.prepared.h);
+    const float prepared_aspect = (float) longer / shorter;
+    plan.window = longer <= overview_size ? (prepared_aspect > 1.5f ? shorter : 0)
+                                          : (prepared_aspect > wide_aspect ? std::min(shorter, crop) : crop);
+    if (plan.window == 0) return plan;
+
+    const auto extent = [window = plan.window](int length) {
+        const float ratio = (float) length / window;
+        if (ratio < 1.f) return length;
+        const int whole = (int) std::floor(ratio);
+        return window * (whole + (ratio - whole > 0.2f ? 1 : 0));
+    };
+    const auto starts = [window = plan.window](int length) {
+        const int count = 1 + (length - 1) / window;
+        std::vector<int> offsets((size_t) count);
+        for (int i = 0; i < count; ++i) offsets[(size_t) i] = std::min(i * window, std::max(0, length - window));
+        return offsets;
+    };
+    plan.refined = {extent(plan.prepared.w), extent(plan.prepared.h)};
+    plan.x = starts(plan.refined.w);
+    plan.y = starts(plan.refined.h);
+    plan.grid = {(int) plan.x.size(), (int) plan.y.size()};
+    return plan;
+}
+
+namespace {
+
+// Intermediate RGB resizes align corners; the final float views sample at pixel centres.
+template<class Read, class Write>
+void step3vl_resize(Size source, Size target, bool centres, Read read, Write write) {
+    const auto scale = [centres](int from, int to) {
+        return centres ? (float) from / to : to > 1 ? (float) (from - 1) / (to - 1) : 0.f;
+    };
+    const float sx = scale(source.w, target.w), sy = scale(source.h, target.h);
+    const auto coordinate = [centres](int i, float factor) {
+        return centres ? (i + 0.5f) * factor - 0.5f : i * factor;
+    };
+    for (int y = 0; y < target.h; ++y) {
+        const float py = coordinate(y, sy);
+        const int iy = (int) std::floor(py);
+        const int y0 = std::clamp(iy, 0, source.h - 1), y1 = std::clamp(iy + 1, 0, source.h - 1);
+        for (int x = 0; x < target.w; ++x) {
+            const float px = coordinate(x, sx);
+            const int ix = (int) std::floor(px);
+            const int x0 = std::clamp(ix, 0, source.w - 1), x1 = std::clamp(ix + 1, 0, source.w - 1);
+            for (int c = 0; c < 3; ++c) {
+                const float a = read(x0, y0, c), b = read(x1, y0, c);
+                const float d = read(x0, y1, c), e = read(x1, y1, c);
+                const float top = a + (b - a) * (px - ix), bottom = d + (e - d) * (px - ix);
+                write(3 * ((size_t) y * target.w + x) + c, top + (bottom - top) * (py - iy));
+            }
+        }
+    }
+}
+
+uint8_t step3vl_pixel(const Image& image, int x, int y, int c) {
+    if (x >= image.w || y >= image.h) return 0;
+    return image.rgb[3 * ((size_t) y * image.w + x) + c];
+}
+
+Image step3vl_resize_rgb(const Image& image, Size canvas, Size target) {
+    Image out{target.w, target.h, std::vector<uint8_t>(3 * (size_t) target.w * target.h)};
+    step3vl_resize(canvas, target, false,
+                   [&](int x, int y, int c) { return (float) step3vl_pixel(image, x, y, c); },
+                   [&](size_t i, float value) { out.rgb[i] = (uint8_t) value; });
+    return out;
+}
+
+}  // namespace
+
+bool step3vl_preprocess(const Image& image, int overview_size, int longest_edge, const float mean[3],
+                       const float stddev[3], std::vector<Step3VLImage>& views, Size& grid) {
+    views.clear();
+    grid = {};
+    const Size source{image.w, image.h};
+    if (source.w <= 0 || source.h <= 0 || (int64_t) source.w * source.h > kMaxImagePixels ||
+        image.rgb.size() != 3 * (size_t) source.w * source.h || overview_size <= 0) return false;
+    for (int c = 0; c < 3; ++c)
+        if (!std::isfinite(mean[c]) || !std::isfinite(stddev[c]) || stddev[c] <= 0) return false;
+    const auto plan = step3vl_slices(source, overview_size, longest_edge);
+    Image prepared_storage;
+    if (!(plan.prepared == source && plan.padded == source))
+        prepared_storage = step3vl_resize_rgb(image, plan.padded, plan.prepared);
+    const Image& prepared = prepared_storage.rgb.empty() ? image : prepared_storage;
+    const auto append_view = [&](const Image& pixels, int left, int top, Size canvas, Size target) {
+        auto& view = views.emplace_back();
+        view.size = target;
+        view.rgb.resize(3 * (size_t) target.w * target.h);
+        step3vl_resize(canvas, target, true,
+                       [&](int x, int y, int c) {
+                           return ((float) step3vl_pixel(pixels, left + x, top + y, c) / 255.f - mean[c]) / stddev[c];
+                       },
+                       [&](size_t i, float value) { view.rgb[i] = value; });
+    };
+    append_view(prepared, 0, 0, plan.prepared, plan.overview);
+    if (plan.window == 0) return true;
+    Image refined_storage;
+    if (!(plan.refined == plan.prepared)) refined_storage = step3vl_resize_rgb(prepared, plan.prepared, plan.refined);
+    const Image& refined = refined_storage.rgb.empty() ? prepared : refined_storage;
+    for (int y : plan.y)
+        for (int x : plan.x)
+            append_view(refined, x, y, {plan.window, plan.window}, {504, 504});
+    grid = plan.grid;
+    return true;
+}
+
 bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
     if (data == nullptr || len == 0) { err = "empty image"; return false; }
     const int n = (int) std::min<size_t>(len, 0x7fffffff);

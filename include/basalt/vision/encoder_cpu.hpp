@@ -32,6 +32,9 @@ public:
     /// of whole cells (patch x merge pixels a side; patchify_padded). out: [cells][proj] floats, the cells in raster order.
     bool encode_padded(const Image& img, std::vector<float>& out, const TapFn& tap = {});
 
+    /// One Step3VL overview or detail crop, in raster token order.
+    bool encode_step3vl(const Step3VLImage& view, std::vector<float>& out, const TapFn& tap = {});
+
 private:
     struct Layer {
         const float *ln1w, *ln1b, *ln2w, *ln2b, *bqkv, *bo, *bup, *bdown;
@@ -39,6 +42,7 @@ private:
         const float *ls1 = nullptr, *ls2 = nullptr;   ///< the class-token tower's layer scales
     };
     bool init_cls(const Mmproj& mp, std::string& err);
+    bool init_step3vl(const Mmproj& mp, std::string& err);
     const Mmproj* mp_ = nullptr;
     int threads_ = 1;
     bool round_ = false, f16_ = false;
@@ -60,6 +64,7 @@ private:
     std::vector<std::vector<uint16_t>> own_w_;
     std::vector<std::vector<float>> own_b_;
     const uint16_t *wm0_ = nullptr, *wm2_ = nullptr;
+    const uint16_t *step_patch_ = nullptr, *step_project_ = nullptr;
 };
 
 }  // namespace basalt::vision

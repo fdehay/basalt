@@ -866,6 +866,8 @@ def vision_item(vision: dict | None, cfg: dict) -> str | None:
     """The startup item for image input: where the encoder runs; None when it is off."""
     if not vision:
         return None
+    if cfg.get("arch") == "step35" and vision.get("mode") == "dynamic":
+        return "vision=cpu"
     gpu = vision_card(vision.get("mode") or "cpu")
     if gpu is not None:
         return f"vision=gpu{gpu}"

@@ -55,6 +55,30 @@ bool is_dense_tensor(const std::string& name, int& layer) {
     return true;
 }
 
+model::Result StepModel::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& count,
+                                    model::ImageGrid& grid) {
+    if (!vision_projector_) return {model::Status::NotImplemented, "step35: started without --vision"};
+    vision::Image image;
+    std::string err;
+    if (!vision::decode_image(data, bytes, image, err)) return {model::Status::Error, "step35 vision: " + err};
+    const auto& hp = vision_projector_->hp();
+    std::vector<vision::Step3VLImage> views;
+    vision::Size crops;
+    if (!vision::step3vl_preprocess(image, hp.image_size, hp.longest_edge, hp.mean, hp.std, views, crops))
+        return {model::Status::Error, "step35 vision: invalid image or projector settings"};
+    rows.clear();
+    std::vector<float> encoded;
+    for (size_t i = 0; i < views.size(); ++i) {
+        // The text prompt places detail crops first, then the overview.
+        if (!vision_encoder_.encode_step3vl(views[(i + 1) % views.size()], encoded))
+            return {model::Status::Error, "step35 vision: image encoder failed"};
+        rows.insert(rows.end(), encoded.begin(), encoded.end());
+    }
+    count = (int) (rows.size() / hp.proj);
+    grid = {crops.w, crops.h};  // ENC carries the tile layout to the server for splitting into prompt records.
+    return {};
+}
+
 StepModel::~StepModel() {
     if (experts_pinned_) {
         if (cudaHostUnregister(experts_.data()) != cudaSuccess) (void) cudaGetLastError();
@@ -175,6 +199,15 @@ model::Result StepModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     if (req.paths.empty()) return {model::Status::Error, "step35: no model file was given"};
     std::string err;
     if (!open(req.paths.front(), err)) return {model::Status::Error, "step35: " + err};
+    vision_projector_.reset();
+    if (req.vision) {
+        if (pack_.vision_range.empty()) return {model::Status::Refused, "step35: this pack has no vision projector"};
+        auto projector = std::make_unique<vision::Mmproj>();
+        if (!projector->open(pack_.vision_range, err, "step3vl") ||
+            !vision_encoder_.init(*projector, req.pool_workers, false, false, err))
+            return {model::Status::Error, "step35 vision: " + err};
+        vision_projector_ = std::move(projector);
+    }
 
     // One card, or a two-card layer split (the second card takes the upper layers). The expert tier follows the
     // layers; the head and the embedding stay on the main card. The standard SplitHooks cut chooses the split from

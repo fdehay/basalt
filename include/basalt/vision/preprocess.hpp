@@ -30,6 +30,25 @@ struct Size {
     bool operator==(const Size& o) const { return w == o.w && h == o.h; }
 };
 
+/// Step3VL layout before pixel interpolation. The overview is encoded first, then square crops in raster order.
+struct Step3VLSlices {
+    Size padded, prepared, overview, refined, grid;
+    int window = 0;
+    std::vector<int> x, y;
+};
+
+/// Plans Step3VL's overview and optional detail crops using the source size and projector metadata.
+Step3VLSlices step3vl_slices(Size source, int overview_size, int longest_edge);
+
+struct Step3VLImage {
+    Size size;
+    std::vector<float> rgb;  ///< normalized interleaved pixels
+};
+
+/// Normalized Step3VL overview followed by detail crops in raster order; `grid` excludes the overview.
+bool step3vl_preprocess(const Image& image, int overview_size, int longest_edge, const float mean[3],
+                       const float stddev[3], std::vector<Step3VLImage>& views, Size& grid);
+
 /// The most pixels one image may have.  A decode guard, not the model's input size: `fit_size` scales the picture
 /// into `max_tokens` merged tokens, so this only bounds the work one request can ask for.  64 MP accepts a phone
 /// camera's full-resolution photo.

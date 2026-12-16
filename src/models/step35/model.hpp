@@ -9,6 +9,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/vision/encoder_cpu.hpp"
 #include "models/step35/expert_tier.hpp"
 #include "models/step35/pack.hpp"
 
@@ -85,6 +86,7 @@ public:
     const std::vector<int>& layer_devices() const { return layer_device_; }
     /// The loaded dense tensors by GGUF name (empty until plan()).
     const std::map<std::string, DevTensor>& dense() const { return dense_; }
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& count, model::ImageGrid& grid);
     /// A loaded dense tensor, or nullptr.
     const DevTensor* dense_tensor(const std::string& name) const {
         auto it = dense_.find(name);
@@ -98,6 +100,8 @@ protected:
     std::string split_part(size_t card) const override { (void) card; return {}; }
 
 private:
+    std::unique_ptr<vision::Mmproj> vision_projector_;
+    vision::CpuEncoder vision_encoder_;
     Pack pack_;
     LoadBudget budget_;
     model::ModelDesc desc_;
