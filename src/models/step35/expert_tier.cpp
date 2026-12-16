@@ -11,12 +11,10 @@
 
 namespace basalt::models::step35 {
 
-Step35ExpertTier::Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>& host, int slots, std::string& err)
+Step35ExpertTier::Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>& host, int slots, std::string& err, bool promote)
     : pack_(pack), host_(host) {
     if (const char* p = std::getenv("BASALT_STEP35_TIER_LFU")) lfu_ = std::atoi(p) != 0;
-    // Promotion + pool admission are default-on (measured: cumulative 1.96x decode locally); env can opt out.
-    promote_ = true;
-    if (const char* p = std::getenv("BASALT_STEP35_PROMOTE")) promote_ = std::atoi(p) != 0;
+    promote_ = promote;
     if (const char* p = std::getenv("BASALT_STEP35_TIER_FLOOR")) floor_ = std::max(0, std::atoi(p));
     cudaGetDevice(&device_);
     uint64_t blob = 0;

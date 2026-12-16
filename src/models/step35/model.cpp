@@ -1,5 +1,6 @@
 // src/models/step35/model.cpp - the Step-3.7-Flash load: the dense tensors to the GPU (milestone 1, T2.3 step A).
 #include "models/step35/model.hpp"
+#include "models/step35/forward.hpp"
 #include "models/step35/session.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
@@ -128,8 +129,7 @@ bool StepModel::ensure_experts(std::string& err) {
 bool StepModel::ensure_tier(std::string& err) {
     if (!ensure_experts(err)) return false;
     if (!cpu_pool_) {
-        int workers = 12;  // measured optimum across every pack (journal pool sweep); env overrides (0 disables)
-        if (const char* e = std::getenv("BASALT_STEP35_CPU_POOL")) workers = std::atoi(e);
+        const int workers = pool_workers_;
         if (workers > 0) {
             cpu_pool_ = std::make_unique<basalt::kernels::cpu::ExpertPool>(workers);
             basalt::log::info("basalt step35", "CPU expert pool: %d workers (misses computed on the CPU)", workers);
@@ -153,16 +153,14 @@ bool StepModel::ensure_tier(std::string& err) {
                 err = "step35 tier: cannot size the VRAM cache";
                 return false;
             }
-            int pct = 95;
-            if (const char* e = std::getenv("BASALT_STEP35_TIER_PCT")) pct = std::atoi(e);
-            pct = std::max(10, std::min(98, pct));
+            const int pct = tier_pct_;
             slots = (int) std::max<uint64_t>(64, std::min<uint64_t>(2048, (uint64_t) free_b * pct / 100 / blob));
             basalt::log::info("basalt step35",
                               "expert tier device %d: %d slots, %.2f GiB (%.2f GiB free, %d%% used, blob %.2f MiB)",
                               d, slots, slots * (double) blob / (1024.0 * 1024.0 * 1024.0),
                               free_b / (1024.0 * 1024.0 * 1024.0), pct, blob / (1024.0 * 1024.0));
         }
-        auto tier = std::make_unique<Step35ExpertTier>(pack_, experts_, slots, err);
+        auto tier = std::make_unique<Step35ExpertTier>(pack_, experts_, slots, err, promote_);
         if (!tier->ok()) return false;
         tiers_[d] = std::move(tier);
     }
@@ -175,6 +173,19 @@ model::Result StepModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     if (req.paths.empty()) return {model::Status::Error, "step35: no model file was given"};
     std::string err;
     if (!open(req.paths.front(), err)) return {model::Status::Error, "step35: " + err};
+
+    const auto setting = [](int flag, const char* env, int fallback) {
+        if (flag >= 0) return flag;
+        const char* text = std::getenv(env);
+        return text ? std::atoi(text) : fallback;
+    };
+    chunk_rows_ = std::clamp(setting(req.step35_chunk, "BASALT_STEP35_CHUNK", 8), 1, kStep35MaxStep);
+    pool_workers_ = setting(req.step35_cpu_pool, "BASALT_STEP35_CPU_POOL", 12);
+    tier_pct_ = std::clamp(setting(req.step35_tier_pct, "BASALT_STEP35_TIER_PCT", 95), 10, 98);
+    pipeline_ = setting(req.step35_pipeline, "BASALT_STEP35_PIPELINE", 0) == 1 && req.gpus.cards.size() == 2;
+    promote_ = setting(req.step35_promote, "BASALT_STEP35_PROMOTE", 1) != 0;
+    basalt::log::info("basalt step35", "chunk=%d cpu_pool=%d tier_pct=%d pipeline=%d promote=%d",
+                      chunk_rows_, pool_workers_, tier_pct_, pipeline_, promote_);
 
     // One card, or a two-card layer split (the second card takes the upper layers). The expert tier follows the
     // layers; the head and the embedding stay on the main card. The standard SplitHooks cut chooses the split from

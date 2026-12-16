@@ -19,17 +19,6 @@
 namespace basalt::models::step35 {
 namespace {
 
-/// The rows one forward takes. 8 is the historical value; a wider step stops the layers re-fetching their experts
-/// (see docs/step35-journal.md). BASALT_STEP35_CHUNK overrides it for an experiment.
-int chunk_rows() {
-    static const int rows = [] {
-        const char* e = std::getenv("BASALT_STEP35_CHUNK");
-        const int want = e ? std::atoi(e) : 8;
-        return std::max(1, std::min(want, kStep35MaxStep));
-    }();
-    return rows;
-}
-
 /// The scratch one card needs for a step of `rows`: one layer's peak live buffer set (attention projections +
 /// MoE grouped buffers coexist inside a layer; `x` persists across layers), from the pack geometry with SWA
 /// worst-case heads, plus 15% headroom. At 512 rows this is ~290 MB (the historical 320 MiB floor); at 2048 it
@@ -44,13 +33,12 @@ size_t arena_bytes_for(int rows, const Pack& p) {
     const int64_t FF = p.geo.n_ff_exp, K = p.geo.n_used;
     const int64_t S = 512;  // MoE + attention compute are token-sliced at 512 rows inside the forward (see forward.cpp)
     // Attention transient is slice-sized (C3); only the no-KV bench path keeps full-T kc/vc buffers.
-    size_t attn = (size_t) (S * D * 4) + (size_t) (S * D * 4) + 3 * (size_t) (S * qdim * 4) +
-                  2 * (size_t) (S * kvdim * 4) + (size_t) (S * D * 4) + (size_t) (S * (D / 32) * 36) +
-                  (size_t) (S * (qdim / 32) * 36) + (size_t) (S * 96 * 4);
-    attn += (size_t) (T * kvdim * 2 * 2);  // kc/vc for the no-cache (bench/reference) path only; session KV passes kv != null
+    const size_t attn = (size_t) (S * (3 * qdim + 2 * kvdim + D + 96) * 4) +
+                        (size_t) (S * (qdim / 32) * 36);
     size_t moe = f(288) + 2 * f(FF) + q8(FF) + 2 * f(D) + f(FF) + (size_t) (S * K * D * 4) +
                  (size_t) (S * K * FF * 4 * 2) + q8(FF);  // slice-sized grouped y_entries + acc/probs scratch
-    size_t peak = f(D) + attn + moe;  // x persists over the whole forward
+    const size_t dense = 3 * f(kStep35DenseFf) + q8(kStep35DenseFf) + f(D);
+    size_t peak = 2 * f(D) + q8(D) + attn + std::max(moe, dense);  // hidden, normalized and quantized rows
     size_t bytes = peak + peak / 7;   // ~15% headroom
     return std::max(bytes, size_t(320) << 20);
 }
@@ -84,7 +72,7 @@ bool StepSession::ensure_kv(std::string& err) {
             layer_devices_.assign((size_t) model_.pack().geo.n_layers, 0);
     }
     // Attention runs in row groups of at most kStep35MmvqCols, so the SWA ring only has to hold one group.
-    if (!kv_alloc(model_.pack(), max_context_, kv_, err, &layer_devices_, std::min(chunk_rows(), kStep35MmvqCols)))
+    if (!kv_alloc(model_.pack(), max_context_, kv_, err, &layer_devices_, std::min(model_.chunk_rows(), kStep35MmvqCols)))
         return false;
     const Pack& p = model_.pack();
     int64_t bytes = 0;
@@ -104,36 +92,12 @@ bool StepSession::ensure_tier(std::string& err) {
     return model_.ensure_tier(err);
 }
 
-bool StepSession::ensure_scratch(std::string& err, bool sync) {
-    return ensure_scratch_full(err, sync, true);
-}
-
-bool StepSession::ensure_scratch_full(std::string& err, bool sync, bool large) {
-    // The arena is small enough to be allocated lazily, as before, so the expert tier still sizes itself from all of
-    // free VRAM. Reserving it up front is only needed if a step's scratch would not fit in what the tier leaves.
-    if (chunk_rows() <= 8) return true;
-    const size_t bytes = arena_bytes_for(chunk_rows(), model_.pack());
+bool StepSession::ensure_scratch(std::string& err) {
+    if (model_.chunk_rows() <= 8) return true;
+    const size_t bytes = arena_bytes_for(model_.chunk_rows(), model_.pack());
     std::vector<int> devices;
     for (int d : layer_devices_)
         if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
-    const bool pipeline = std::getenv("BASALT_STEP35_PIPELINE") != nullptr;
-    if (pipeline && !sync) {
-        // Arm the pipeline at prepare (before the tier sizes): workspace_ keeps d0, stage-B owns d1.
-        if (!devices.empty() && !workspace_.reserve(devices[0], bytes, err)) return false;
-        for (size_t i = 1; i < devices.size(); ++i) {
-            workspace_.release(devices[i]);
-            if (!pipe_ws_b_.reserve(devices[i], bytes, err)) return false;
-        }
-        return true;
-    }
-    if (pipeline && !large) {
-        // Single-row forwards (decode) ride the default arena on the released card: their scratch is window-bound,
-        // not context- or chunk-sized, so the 320 MiB default suffices. No reclaim, no fresh block.
-        return true;
-    }
-    // Synchronous ownership (every forward the session runs alone in time): workspace_ owns every card.
-    // pipe_ws_b_ is idle whenever a synchronous forward runs, so its card hands back without overlap.
-    for (size_t i = 1; i < devices.size(); ++i) pipe_ws_b_.release(devices[i]);
     for (int d : devices)
         if (!workspace_.reserve(d, bytes, err)) return false;
     return true;
@@ -141,15 +105,14 @@ bool StepSession::ensure_scratch_full(std::string& err, bool sync, bool large) {
 
 model::Result StepSession::prepare() {
     std::string err;
-    // ensure_scratch(false) arms the pipeline ownership before the tier sizes (tier sees 1 arena per card).
-    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err, false) || !ensure_tier(err))
+    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err) || !ensure_tier(err))
         return {model::Status::Error, "step35: " + err};
     return {};
 }
 
 model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos, bool want_logits, const DeviceSample* sample) {
-    if (n < 1 || n > chunk_rows())
-        return {model::Status::Error, "step35: a step takes 1.." + std::to_string(chunk_rows()) + " tokens"};
+    if (n < 1 || n > model_.chunk_rows())
+        return {model::Status::Error, "step35: a step takes 1.." + std::to_string(model_.chunk_rows()) + " tokens"};
     if (pos < 0 || pos + n > max_context_) return {model::Status::Refused, "step35: the context is full"};
     const auto started = std::chrono::steady_clock::now();
     const auto elapsed_ms = [&] {
@@ -157,7 +120,7 @@ model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos,
     };
     {
         std::string err;
-        if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch_full(err, true, n > 8) || !ensure_tier(err))
+        if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err) || !ensure_tier(err))
             return {model::Status::Error, "step35: " + err};
         if (basalt::core::diagnostics().profile)
             basalt::log::info("basalt step35", "after ensure experts/kv/tier T=%d wall_ms=%.3f", n, elapsed_ms());
@@ -172,7 +135,7 @@ model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos,
         }
         logits_ = std::move(logits);
         logits_rows_ = want_logits && model_.pack().geo.n_vocab > 0
-                            ? (int) (logits_.size() / (size_t) model_.pack().geo.n_vocab)
+                            ? (sample ? 1 : (int) (logits_.size() / (size_t) model_.pack().geo.n_vocab))
                             : 0;
         logits_on_device_ = sample != nullptr;
         pos_ = pos + n;
@@ -198,12 +161,12 @@ model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
         logits_rows_ = 0;
     }
     if (r.pos != pos_) return {model::Status::Error, "step35: prefill out of order"};
-    if (const char* p = std::getenv("BASALT_STEP35_PIPELINE"); p && p[0] == '1') {
+    if (model_.pipeline()) {
         if (auto res = prefill_pipelined(r); res) return *res;
     }
     int done = 0;
     while (done < r.n_tokens) {
-        const int n = std::min(chunk_rows(), r.n_tokens - done);
+        const int n = std::min(model_.chunk_rows(), r.n_tokens - done);
         {
             model::Result res = run_tokens(r.tokens + done, n, r.pos + done, done + n == r.n_tokens);
             if (!res.ok()) return res;
@@ -240,27 +203,28 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
     if (splitL <= 0 || d1 == d0) return std::nullopt;
     for (int l = splitL; l < n_layers; ++l)
         if (layer_devices_[(size_t) l] != d1) return std::nullopt;
-    const int chunk = chunk_rows();
+    const int cap = model_.chunk_rows();
+    const int min_overlap_rows = 768;
+    // Balance the pipeline stages' input chunks instead of leaving a tiny final chunk. For a request
+    // that fits in one configured step, split it only when both chunks have enough work to overlap.
+    int count = 1 + (r.n_tokens - 1) / cap;
+    if (count == 1 && r.n_tokens >= 2 * min_overlap_rows) count = 2;
+    if (count < 2) return std::nullopt;
     struct Chunk {
         int done, n;
     };
     std::vector<Chunk> chunks;
-    for (int done = 0; done < r.n_tokens; done += chunk) {
-        const int n = std::min(chunk, r.n_tokens - done);
+    int done = 0;
+    for (int remaining = count; remaining > 0; --remaining) {
+        const int n = 1 + (r.n_tokens - done - 1) / remaining;
         if (n <= 1) return std::nullopt;
         chunks.push_back({done, n});
+        done += n;
     }
-    if (chunks.size() < 2) return std::nullopt;
     std::string err;
-    // Sync-path reserve order (workspace_ arenas already exist from prepare; the tier already sized against them).
-    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_tier(err))
+    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err) || !ensure_tier(err))
         return model::Result{model::Status::Error, "step35: " + err};
-    const size_t arena = arena_bytes_for(chunk, model_.pack());
-    // Stage B uses pipe_ws_b_ (armed at prepare, before the tier sized). If a synchronous forward reclaimed d1
-    // since (sequential engine dispatch, so this never overlaps), re-arm it here; if the arena does not fit,
-    // fall through to the synchronous loop rather than fail.
-    workspace_.release(d1);
-    if (!pipe_ws_b_.reserve(d1, arena, err)) return std::nullopt;
+    workspace_.transfer_to(d1, pipe_ws_b_);
     // Stage-filtered tier tables: only the stage's layers, so begin_token/begin_layer state never crosses threads.
     const auto stage_tiers = [&](int lo, int hi) {
         std::vector<Step35ExpertTier*> t((size_t) n_layers, nullptr);
@@ -287,7 +251,10 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
     const bool last_want = true;  // prefill_chunk semantics: logits for the final chunk only (matches run_tokens)
     std::thread thread_a([&, state] {
         for (int i = 0; i < nc; ++i) {
-            if (state->stop) return;
+            {
+                std::lock_guard<std::mutex> lk(state->m);
+                if (state->stop) return;
+            }
             std::vector<float> dummy;
             std::string err;
             // Stage A reuses workspace_: run_forward resets it per call, but only A's swaps land on card d0
@@ -318,6 +285,8 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
                 state->cv.wait(lk, [&] { return state->stop || state->a_done[(size_t) i] != 0; });
                 if (state->stop) return;
             }
+            // The final head runs on card d0. Stage A has finished that card before publishing the last chunk.
+            if (i == nc - 1) workspace_.transfer_to(d0, pipe_ws_b_);
             std::string err;
             if (!forward_step(model_.pack(), model_.dense(), kv_, model_.experts().data(),
                               r.tokens + chunks[(size_t) i].done, chunks[(size_t) i].n,
@@ -339,12 +308,15 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
                 std::lock_guard<std::mutex> lk(state->m);
                 state->stop = true;
                 state->errs[(size_t) i] = "step35: prefill stopped";
+                state->cv.notify_all();
                 return;
             }
         }
     });
     thread_a.join();
     thread_b.join();
+    pipe_ws_b_.transfer_to(d0, workspace_);
+    pipe_ws_b_.transfer_to(d1, workspace_);
     for (int i = 0; i < nc; ++i)
         if (!state->errs[(size_t) i].empty())
             return model::Result{model::Status::Error, "step35: " + state->errs[(size_t) i]};
@@ -528,15 +500,12 @@ model::Result StepSession::running_state(int64_t pos, bool save, core::RunningSt
         core::DeviceRegion k{kv_.k[(size_t) l], (size_t) cells * row};
         core::DeviceRegion v{kv_.v[(size_t) l], (size_t) cells * row};
         const int d = kv_.device.empty() ? 0 : kv_.device[(size_t) l];
-        if (d1 >= 0 && d == d1) {
-            peer.push_back(k);
-            peer.push_back(v);
-        } else {
-            if (d0 < 0) d0 = d;
-            else if (d != d0 && d1 < 0) d1 = d;
-            main.push_back(k);
-            main.push_back(v);
-        }
+        if (d0 < 0) d0 = d;
+        if (d != d0 && d1 < 0) d1 = d;
+        if (d != d0 && d != d1) return {model::Status::Error, "step35: checkpoint spans more than two devices"};
+        auto& regions = d == d0 ? main : peer;
+        regions.push_back(k);
+        regions.push_back(v);
     }
     s.regions = std::move(main);
     s.peer_regions = std::move(peer);

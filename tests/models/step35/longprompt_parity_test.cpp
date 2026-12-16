@@ -1,8 +1,6 @@
-// tests/models/step35/longprompt_parity_test.cpp - a 8192-token prompt prefilled through one StepSession at the
-// process's BASALT_STEP35_CHUNK size, printing a last-row logit checksum. Run twice with different chunk sizes
-// (512 vs 2048 vs 8192) and compare: chunk-size invariance must hold bitwise (identical kernels per row/entry
-// regardless of chunking; boundaries are multiples of the 8-row attention group). Single session per process by
-// design: the session parity test holds several live sessions and cannot fit large-chunk workspaces.
+// Run one session per process to fit large workspaces. Use PROMPT_N=513 or 6144 to exercise C3.
+// Save a reference with LONGPROMPT_OUT, then rerun with LONGPROMPT_REF and a different chunk size.
+// The fixture contains full logit rows after prefill and after one continuation token.
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
 #include "models/step35/model.hpp"
@@ -12,8 +10,10 @@
 #include <string>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 int main(int argc, char** argv) {
@@ -62,7 +62,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     const char* ce = std::getenv("BASALT_STEP35_CHUNK");
-    const int lchunk = std::max(1, std::min(ce ? std::atoi(ce) : 512, 8192));
+    const int lchunk = std::clamp(ce ? std::atoi(ce) : 8,
+                                  1, basalt::models::step35::kStep35MaxStep);
     std::printf("longprompt chunk size: %d\n", lchunk);
     for (int off = 0; off < prompt_n; off += lchunk) {
         basalt::model::PrefillRequest r;
@@ -75,21 +76,69 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    std::vector<float> ll((size_t) model.desc().n_vocab);
-    // On-device head: d_logits_ holds the last row; copy_logits(0) reads it back.
-    if (!ls.copy_logits(0, ll.data()).ok()) {
+    const size_t vocab = (size_t) model.desc().n_vocab;
+    std::vector<float> ll(2 * vocab);
+    const int last_step = (prompt_n - 1) % lchunk + 1;
+    const auto head_rows = [](int rows) { return rows <= basalt::models::step35::kStep35MmvqCols ? rows : 1; };
+    const int window = model.pack().geo.window;
+    const int before_window = window - (prompt_n - last_step);
+    // A step crossing the SWA boundary returns logit rows from both sub-steps.
+    const int last_row = before_window > 0 && before_window < last_step
+                             ? head_rows(before_window) + head_rows(last_step - before_window) - 1
+                             : head_rows(last_step) - 1;
+    if (!ls.copy_logits(last_row, ll.data()).ok()) {
         std::printf("longprompt copy_logits failed\n");
         return 1;
     }
-    double sum = 0.0;
-    for (float v : ll) sum += (double) v;
-    const long argmax = (long) (std::max_element(ll.begin(), ll.end()) - ll.begin());
-    std::printf("longprompt checksum: sum=%.10f argmax=%ld\n", sum, argmax);
+    const int32_t next = 42;
+    basalt::model::DecodeRequest continuation;
+    continuation.tokens = &next;
+    continuation.n_tokens = 1;
+    continuation.pos = prompt_n;
+    const auto decoded = ls.decode_window(continuation);
+    if (!decoded.ok() || !ls.copy_logits(0, ll.data() + vocab).ok()) {
+        std::printf("longprompt continuation failed: %s\n", decoded.message.c_str());
+        return 1;
+    }
+    for (size_t i = 0; i < ll.size(); ++i) {
+        if (!std::isfinite(ll[i])) {
+            std::printf("longprompt non-finite logit at row %zu token %zu\n", i / vocab, i % vocab);
+            return 1;
+        }
+    }
+    if (const char* path = std::getenv("LONGPROMPT_REF")) {
+        std::vector<float> ref(ll.size());
+        FILE* f = std::fopen(path, "rb");
+        if (!f) {
+            std::perror(path);
+            return 1;
+        }
+        const bool valid = std::fread(ref.data(), sizeof(float), ref.size(), f) == ref.size() &&
+                           std::fgetc(f) == EOF && !std::ferror(f);
+        std::fclose(f);
+        if (!valid) {
+            std::printf("longprompt invalid reference: %s\n", path);
+            return 1;
+        }
+        for (size_t i = 0; i < ll.size(); ++i) {
+            if (std::memcmp(&ll[i], &ref[i], sizeof(float)) != 0) {
+                std::printf("longprompt mismatch at row %zu token %zu: %.9g vs %.9g\n",
+                            i / vocab, i % vocab, ll[i], ref[i]);
+                return 1;
+            }
+        }
+        std::printf("longprompt prefill and continuation match bitwise\n");
+    }
     if (const char* out_path = std::getenv("LONGPROMPT_OUT")) {
         FILE* f = std::fopen(out_path, "wb");
-        if (f) {
-            std::fwrite(ll.data(), sizeof(float), ll.size(), f);
-            std::fclose(f);
+        if (!f) {
+            std::perror(out_path);
+            return 1;
+        }
+        const size_t written = std::fwrite(ll.data(), sizeof(float), ll.size(), f);
+        if (std::fclose(f) != 0 || written != ll.size()) {
+            std::printf("longprompt failed writing %s\n", out_path);
+            return 1;
         }
     }
     return 0;

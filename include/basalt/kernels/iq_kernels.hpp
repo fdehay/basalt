@@ -67,6 +67,7 @@ struct NativeExpertLayout {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     /// The gated activation is GELU in its tanh form, h = gelu_tanh(g) up, instead of SiLU (not with the limit or the caps).
     bool gelu = false;
+    bool exact_mmvq = false;           // Q3_K/Q4_K projections with the single-column MMVQ reduction
 };
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.
@@ -104,11 +105,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
 /// native_expert_grouped with the SwiGLU limited: gate capped above at `swiglu_limit`, up clamped to
-/// [-swiglu_limit, swiglu_limit] before the product.  Everything else is the same launches.
+/// [-swiglu_limit, swiglu_limit] before the product. With clamp_after_silu, cap the SiLU result instead.
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
-                                   void* scratch, float* out, void* stream, int64_t grid_groups = 0);
+                                   void* scratch, float* out, void* stream, int64_t grid_groups = 0, bool clamp_after_silu = false);
 /// A dense gated MLP with the limited SwiGLU (a shared expert): `blob` (device) is [gate rows | up rows | down rows] as a
 /// native expert's, `n_tok` (<= cap_tok) q8_1 rows go through it, row t of `out` (n_embd floats) is token t's output.
 /// `scratch`: gated_mlp_scratch_bytes(cap_tok, n_ff), caller-owned (nothing is allocated, so it can be captured).

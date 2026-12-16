@@ -8,7 +8,11 @@
 #include "basalt/program/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/step35/meta.hpp"
+#include "models/step35/forward.hpp"
 #include "models/step35/model.hpp"
+
+#include <charconv>
+#include <string_view>
 
 namespace basalt::models::step35 {
 namespace {
@@ -54,7 +58,24 @@ public:
         return f;
     }
 
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
+    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
+        const auto read = [&](int& value, int lo, int hi) {
+            const std::string_view text(args.next(a.c_str()));
+            int parsed = 0;
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+            if (error != std::errc{} || end != text.data() + text.size() || parsed < lo || parsed > hi) {
+                basalt::log::error("basalt step35", "%s requires an integer in %d..%d", a.c_str(), lo, hi);
+                code = 2;
+            } else {
+                value = parsed;
+            }
+            return true;
+        };
+        if (a == "--step35-chunk") return read(o.step35_chunk, 1, kStep35MaxStep);
+        if (a == "--step35-cpu-pool") return read(o.step35_cpu_pool, 0, 256);
+        if (a == "--step35-tier-pct") return read(o.step35_tier_pct, 10, 98);
+        if (a == "--step35-pipeline") return read(o.step35_pipeline, 0, 1);
+        if (a == "--step35-promote") return read(o.step35_promote, 0, 1);
         if (a == "--kv") {
             o.kv = args.next("--kv");
             return true;

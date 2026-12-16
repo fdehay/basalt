@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <type_traits>
 #include "basalt/log.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -3684,7 +3685,7 @@ namespace {
 
 // SwiGLU with a limit, then the q8_1 blocks (the same pass as swiglu_q8_1_entries_kernel): gate is capped above at
 // `limit`, up is clamped to [-limit, limit], silu is expf-exact.
-template<bool PDL>
+template<bool PDL, bool POST_CLAMP>
 __global__ void __launch_bounds__(256) swiglu_clamp_q8_1_entries_kernel(const float* __restrict__ gate,
                                                                         const float* __restrict__ up,
                                                                         const int32_t* __restrict__ grp_start,
@@ -3695,9 +3696,10 @@ __global__ void __launch_bounds__(256) swiglu_clamp_q8_1_entries_kernel(const fl
     if constexpr (PDL) pdl_wait();
     for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
          i += (long long) gridDim.x * blockDim.x) {
-        const float g = fminf(gate[i], limit);
+        const float g = POST_CLAMP ? gate[i] : fminf(gate[i], limit);
         const float u = fmaxf(fminf(up[i], limit), -limit);
-        const float h = __fmul_rn(g / (1.0f + expf(-g)), u);
+        const float silu = g / (1.0f + expf(-g));
+        const float h = __fmul_rn(POST_CLAMP ? fminf(silu, limit) : silu, u);
         q8_1_store(h, hq, i);
     }
 }
@@ -3750,7 +3752,7 @@ __global__ void __launch_bounds__(256) gelu_q8_1_entries_kernel(const float* __r
     }
 }
 
-enum class Act { Plain, Clamp, Softcap, Gelu };
+enum class Act { Plain, Clamp, PostClamp, Softcap, Gelu };
 
 // native_expert_grouped's body; ACT selects the activation at compile time, so the plain instantiation is the original
 // launch sequence.
@@ -3759,7 +3761,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                   const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                   int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                   int64_t grid_groups, [[maybe_unused]] float limit) {
-    constexpr bool CLAMP = ACT == Act::Clamp;
+    constexpr bool CLAMP = ACT == Act::Clamp || ACT == Act::PostClamp;
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (cpu::exl3_supported(L.gu_type)) {   // the EXL3 types have their own kernels and no clamp or softcap
         basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no clamped or softcap variant", L.gu_type);
@@ -3774,12 +3776,17 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const bool v1 = g_grouped_v1;
-    const bool chain = g_gu2 >= 2 && !v1 && !g_old_kernels;   // SwiGLU and down as dependents
+    const bool chain = g_gu2 >= 2 && !v1 && !g_old_kernels && !L.exact_mmvq;   // SwiGLU and down as dependents
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (g_exp_phase != 2) {
-    if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
+    if (L.exact_mmvq) {
+        native_mmvq_grouped_k(L.gu_type, grp_ptr, grp_start, n_groups, (int) gy, ent_tok, nullptr,
+                              X, gate, 0, (int) L.n_embd, (int) L.n_ff, s);
+        native_mmvq_grouped_k(L.up_type, grp_ptr, grp_start, n_groups, (int) gy, ent_tok, nullptr,
+                              X, up, L.up_off, (int) L.n_embd, (int) L.n_ff, s);
+    } else if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
             basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
                                L.gu_type, L.up_type);
@@ -3830,11 +3837,13 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                 gate, up, grp_start, n_groups, (int) L.n_ff, L.gate_softcap, L.up_softcap, hq);
     } else if constexpr (CLAMP) {
         if (chain)
-            launch_dependent(swiglu_clamp_q8_1_entries_kernel<true>, dim3((unsigned) ((nh + 255) / 256)), s,
+            launch_dependent(swiglu_clamp_q8_1_entries_kernel<true, ACT == Act::PostClamp>, dim3((unsigned) ((nh + 255) / 256)), s,
                              (const float*) gate, (const float*) up, grp_start, n_groups, (int) L.n_ff, limit, hq);
         else
-            swiglu_clamp_q8_1_entries_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
+            swiglu_clamp_q8_1_entries_kernel<false, ACT == Act::PostClamp><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
                 gate, up, grp_start, n_groups, (int) L.n_ff, limit, hq);
+    } else if (L.exact_mmvq) {
+        native_swiglu_quantize_q8_1(gate, up, hq, (int) (L.n_ff * cap_entries), 1, s);
     } else if (sw_v1) {
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
         quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
@@ -3850,7 +3859,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (g_exp_phase == 1) return;
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
-    if (!v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
+    if (L.exact_mmvq) {
+        native_mmvq_grouped_k(L.d_type, grp_ptr, grp_start, n_groups, (int) gy, nullptr, ent_dst,
+                              hq, out, L.down_off, (int) L.n_ff, (int) L.n_embd, s);
+    } else if (!v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
         down_stream<40>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else if (!v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
@@ -3895,7 +3907,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
-                                   void* scratch, float* out, void* stream, int64_t grid_groups) {
+                                   void* scratch, float* out, void* stream, int64_t grid_groups, bool clamp_after_silu) {
+    if (clamp_after_silu) {
+        grouped_impl<Act::PostClamp>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                     x_q8_1, scratch, out, stream, grid_groups, swiglu_limit);
+        return;
+    }
     grouped_impl<Act::Clamp>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
                              out, stream, grid_groups, swiglu_limit);
 }

@@ -49,6 +49,7 @@ Diff diff_of(const std::vector<float>& a, const std::vector<float>& b) {
     Diff d;
     long double se = 0.0, sr = 0.0;
     for (size_t i = 0; i < b.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return {INFINITY, INFINITY};
         const double e = std::fabs((double) a[i] - b[i]);
         d.max_abs = std::max(d.max_abs, e);
         se += (long double) e * e;
@@ -133,7 +134,7 @@ int main(int argc, char** argv) {
     }
     const Diff d_ref = diff_of(one, ref);
     report("prefill last row vs fork", d_ref);
-    if (std::max_element(one.begin(), one.end()) - one.begin() != 11111) ++g_fail;
+    if (d_ref.rel_rms > 0.06 || std::max_element(one.begin(), one.end()) - one.begin() != 11111) ++g_fail;
 
     // the same prompt in two chunks, in a second session over the same weights and experts
     basalt::models::step35::StepSession chunked(model, pack, 512);
@@ -276,6 +277,7 @@ int main(int argc, char** argv) {
     const auto rh = chunked.decode_window(ds);
     const auto rl = sessions[0]->copy_logits(0, device_logits.data());
     if (!rs.ok() || !rh.ok() || !rl.ok() || sampled < 0 || sampled >= vocab || sampled != sampled_host ||
+        !std::isfinite(diff_of(sampled_logits, device_logits).max_abs) ||
         std::memcmp(sampled_logits.data(), device_logits.data(), (size_t) vocab * sizeof(float)) != 0) {
         std::printf("sampled decode mismatch: device=%d host=%d (%s / %s / %s)\n", sampled, sampled_host,
                     rs.message.c_str(), rh.message.c_str(), rl.message.c_str());

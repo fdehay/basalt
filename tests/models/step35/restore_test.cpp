@@ -4,6 +4,7 @@
 // runs a different tail (overwriting KV), restores cells + pos, then continues with the same `more`:
 // its logits at the anchor row must match A's (grouped tolerance stream extension, as in the spec test).
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
 #include "models/step35/model.hpp"
@@ -42,11 +43,19 @@ bool prefill(StepSession& s, const int32_t* toks, int64_t pos, int n, int chunk)
 
 int main(int argc, char** argv) {
     const std::string pack = argc >= 2 ? argv[1] : "/home/fdehay/basalt/packs/Step-3.7-Flash-Q3_K_M.basalt";
+    const bool split = argc >= 3 && std::string(argv[2]) == "--split";
     StepModel model;
     basalt::model::LoadRequest req;
     req.paths = {pack};
-    req.max_context = 16384;
+    req.max_context = split ? 2048 : 16384;
     req.sessions = 1;
+    if (split) {
+        req.gpus.mode = basalt::program::GpuMode::Split;
+        req.gpus.cards.resize(2);
+        req.gpus.cards[0].device = req.gpus.cards[0].index = 0;
+        req.gpus.cards[1].device = req.gpus.cards[1].index = 1;
+        req.gpus.diag_cut = 29;
+    }
     basalt::core::LoadPlan reads;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions;
     auto pr = model.plan(req, reads, sessions);
@@ -70,13 +79,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const int N = 8192, CHUNK = 2048;
+    const int N = split ? 1024 : 8192;
+    const int CHUNK = split ? 512 : 2048;
     const auto prompt = make_tokens(N, 7);
     const auto more = make_tokens(384, 42);
     const auto junk = make_tokens(1024, 999);
     const int64_t vocab = model.pack().geo.n_vocab;
 
-    StepSession sess_a(model, pack, 16384), sess_b(model, pack, 16384);
+    StepSession sess_a(model, pack, req.max_context), sess_b(model, pack, req.max_context);
     if (!prefill(sess_a, prompt.data(), 0, N, CHUNK) || !prefill(sess_a, more.data(), N, 384, 384)) {
         std::printf("A failed\n");
         return 1;
@@ -87,7 +97,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::vector<basalt::core::ConversationKv> saved;
-    if (!sess_b.save_cells(saved, N).ok()) {
+    if (!split && !sess_b.save_cells(saved, N).ok()) {
         std::printf("save_cells failed\n");
         return 1;
     }
@@ -98,13 +108,32 @@ int main(int argc, char** argv) {
     }
     std::printf("saved %zu cells entries; running_state %zu regions (peer %zu), %zu bytes\n", saved.size(),
                 rs.regions.size(), rs.peer_regions.size(), rs.bytes());
+    std::vector<uint8_t> running;
+    if (split) {
+        const auto on_device = [](const auto& regions, int device) {
+            return !regions.empty() && std::all_of(regions.begin(), regions.end(), [device](const auto& region) {
+                cudaPointerAttributes attributes{};
+                return cudaPointerGetAttributes(&attributes, region.dev) == cudaSuccess && attributes.device == device;
+            });
+        };
+        if (rs.peer_device != 1 || !on_device(rs.regions, 0) || !on_device(rs.peer_regions, 1)) {
+            std::printf("running regions assigned to the wrong GPU\n");
+            return 1;
+        }
+        running.resize(rs.bytes());
+        if (!basalt::core::running_copy_out(rs, running.data(), err)) {
+            std::printf("running checkpoint save failed: %s\n", err.c_str());
+            return 1;
+        }
+    }
     model::PrefillRequest scr;
     scr.tokens = junk.data();
     scr.n_tokens = 1024;
     scr.pos = 0;
-    if (!sess_b.prefill_chunk(scr).ok() || !sess_b.running_restored(N, nullptr).ok() ||
-        !sess_b.restore_cells(saved, N).ok() || !prefill(sess_b, more.data(), N, 384, 384)) {
-        std::printf("restore or continuation failed\n");
+    if (!sess_b.prefill_chunk(scr).ok() ||
+        (split ? !basalt::core::running_copy_in(rs, running.data(), err) : !sess_b.restore_cells(saved, N).ok()) ||
+        !sess_b.running_restored(N, nullptr).ok() || !prefill(sess_b, more.data(), N, 384, 384)) {
+        std::printf("restore or continuation failed: %s\n", err.c_str());
         return 1;
     }
     std::vector<float> la((size_t) vocab), lb((size_t) vocab);
@@ -115,6 +144,10 @@ int main(int argc, char** argv) {
     double num = 0, den = 0;
     int64_t argmax_a = -1, argmax_b = -1;
     for (size_t i = 0; i < la.size(); ++i) {
+        if (!std::isfinite(la[i]) || !std::isfinite(lb[i])) {
+            std::printf("non-finite restored logit at %zu\n", i);
+            return 1;
+        }
         num += (double) (la[i] - lb[i]) * (la[i] - lb[i]);
         den += (double) la[i] * la[i];
         if (argmax_a < 0 || la[i] > la[(size_t) argmax_a]) argmax_a = (int64_t) i;
@@ -123,7 +156,8 @@ int main(int argc, char** argv) {
     const double rel_rms = den > 0 ? std::sqrt(num / den) : 0.0;
     std::printf("logits rel RMS = %.6f, argmax A=%lld B=%lld (match=%d)\n", rel_rms, (long long) argmax_a,
                 (long long) argmax_b, (int) (argmax_a == argmax_b));
-    const bool ok = saved.size() > 0 && !rs.regions.empty() && argmax_a == argmax_b && rel_rms < 0.01;
+    const bool ok = split ? std::memcmp(la.data(), lb.data(), la.size() * sizeof(float)) == 0
+                          : !saved.empty() && !rs.regions.empty() && argmax_a == argmax_b && rel_rms < 0.01;
     std::printf("step35 restore test: %s\n", ok ? "done" : "FAILED");
     return ok ? 0 : 1;
 }

@@ -165,4 +165,10 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
 
+// K-quant grouped rows with the same reduction order as single-column MMVQ.
+void native_mmvq_grouped_k(int type, const unsigned long long* groups, const int32_t* starts,
+                           const int32_t* count, int capacity, const int32_t* input_rows,
+                           const int32_t* output_rows, const void* input, float* output,
+                           size_t weight_offset, int n_in, int n_out, void* stream);
+
 } // namespace basalt::kernels

@@ -91,6 +91,9 @@ public:
         return it == dense_.end() ? nullptr : &it->second;
     }
 
+    int chunk_rows() const { return chunk_rows_; }
+    bool pipeline() const { return pipeline_; }
+
 protected:
     // ---- gpu-mode split: the layer bytes (weights + KV) and the cards' room; the cut comes from the shares.
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
@@ -98,6 +101,8 @@ protected:
     std::string split_part(size_t card) const override { (void) card; return {}; }
 
 private:
+    int chunk_rows_ = 8, pool_workers_ = 12, tier_pct_ = 95;
+    bool pipeline_ = false, promote_ = true;
     Pack pack_;
     LoadBudget budget_;
     model::ModelDesc desc_;

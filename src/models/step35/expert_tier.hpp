@@ -28,7 +28,7 @@ public:
 
     /// `host` is the pack's experts section in host memory (it must outlive the tier). `slots` is the number of VRAM
     /// blobs; at least 64 (one 8-row step's experts) are needed. False with `err` when the slots cannot be allocated.
-    Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>& host, int slots, std::string& err);
+    Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>& host, int slots, std::string& err, bool promote = true);
     ~Step35ExpertTier();
     Step35ExpertTier(const Step35ExpertTier&) = delete;
     Step35ExpertTier& operator=(const Step35ExpertTier&) = delete;

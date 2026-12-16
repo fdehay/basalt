@@ -21,6 +21,7 @@ class Step35ExpertTier;
 /// session.cpp arena_bytes_for). Capped at 6144: single forwards above ~6150 rows produce frozen output
 /// (prompt-independent), a pre-existing kernel limit under investigation - chunking above it is safe.
 inline constexpr int kStep35MaxStep = 6144;
+inline constexpr int kStep35DenseFf = 11264;
 
 /// native_mmvq's activation columns per call. A wider row batch is run in slices of this many columns.
 inline constexpr int kStep35MmvqCols = 8;
@@ -36,9 +37,8 @@ public:
     /// Allocates the card's arena up front at `bytes`, so a caller that sizes something else from free VRAM afterwards
     /// (the expert tier) leaves room for it.
     bool reserve(int device, size_t bytes, std::string& err);
-    /// Frees one card's arena (the pipelined prefill hands the second card's arena to a stage workspace so the total
-    /// workspace footprint matches the synchronous path).
-    void release(int device);
+    /// Moves an idle card arena between stage workspaces without reallocating its device memory.
+    void transfer_to(int device, ForwardWorkspace& target);
     void reset();
     size_t mark(int device) const;
     void rewind(int device, size_t mark);

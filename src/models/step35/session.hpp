@@ -58,8 +58,7 @@ private:
     /// Arena ownership. `sync=true` (every synchronous forward): workspace_ owns one arena per card.
     /// `sync=false` (prepare, before the tier sizes): with the pipeline on, workspace_ keeps card d0's arena and
     /// card d1's moves to pipe_ws_b_, so the tier sizes against exactly the synchronous footprint (1 arena/card).
-    bool ensure_scratch(std::string& err, bool sync = true);
-    bool ensure_scratch_full(std::string& err, bool sync, bool large);
+    bool ensure_scratch(std::string& err);
     bool ensure_tier(std::string& err);
     model::Result run_tokens(const int32_t* tokens, int n, int64_t pos, bool want_logits = true,
                              const DeviceSample* sample = nullptr);

@@ -35,7 +35,7 @@ constexpr int HD = 128;
 constexpr int NE = 288;
 constexpr int K = 8;
 constexpr int FF = 1280;
-constexpr int DENSE_FF = 11264;
+constexpr int DENSE_FF = kStep35DenseFf;
 
 struct Dev {
     void* p = nullptr;
@@ -457,7 +457,8 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             // the mmvq/gate kernels are row-local, so slicing is bitwise vs the full-T path.
             Dev xn, q, k, v, qo, kc, vc, attn, gate, attn_out, xq, xq2;
             const int SLICE = 512;
-            if (!alloc(xn, (size_t) SLICE * D * sizeof(float), "xn", err) ||
+            // FFN normalization and input quantization reuse these two buffers for the entire step.
+            if (!alloc(xn, (size_t) T * D * sizeof(float), "xn", err) ||
                 !alloc(q, (size_t) SLICE * qdim * sizeof(float), "q", err) ||
                 !alloc(k, (size_t) SLICE * kvdim * sizeof(float), "k", err) ||
                 !alloc(v, (size_t) SLICE * kvdim * sizeof(float), "v", err) ||
@@ -465,7 +466,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 !alloc(attn, (size_t) SLICE * qdim * sizeof(float), "attn", err) ||
                 !alloc(gate, (size_t) SLICE * nh * sizeof(float), "gate", err) ||
                 !alloc(attn_out, (size_t) SLICE * D * sizeof(float), "attn_out", err) ||
-                !alloc(xq, q8_1_bytes_rows(D, SLICE), "xq", err) ||
+                !alloc(xq, q8_1_bytes_rows(D, T), "xq", err) ||
                 !alloc(xq2, q8_1_bytes_rows(qdim, SLICE), "xq2", err))
                 return false;
             if (!kv && (!alloc(kc, (size_t) T * kvdim * sizeof(uint16_t), "kc", err) ||
@@ -480,7 +481,6 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             prof.begin(0, st);
             for (int a0 = 0; a0 < T; a0 += SLICE) {
                 const int n = std::min(SLICE, T - a0);
-                const int64_t gpos = pos0 + a0;
                 float* x_t = (float*) x.p + (size_t) a0 * (size_t) D;
                 basalt::kernels::rms_norm_rows(x_t, (const float*) attn_norm->ptr, (float*) xn.p, n, D,
                                                p.geo.rms_eps, st);
@@ -489,19 +489,28 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                 mmvq_rows(wk->type, wk->ptr, xq.p, (float*) k.p, D, kvdim, n, st);
                 mmvq_rows(wv->type, wv->ptr, xq.p, (float*) v.p, D, kvdim, n, st);
                 mmvq_rows(wg->type, wg->ptr, xq.p, (float*) gate.p, D, nh, n, st);
-                basalt::kernels::attn_qk_prepare((const float*) q.p, (const float*) k.p, (const float*) v.p,
-                                                 (const float*) qn->ptr, (const float*) kn->ptr, p.geo.rms_eps,
-                                                 rope, (const int32_t*) d_pos.p + (size_t) a0 * 3, n, nh, nkv,
-                                                 (float*) qo.p, kc_ptr, vc_ptr, gpos, st, HD, false,
-                                                 kv && swa ? kv->cap : 0);
-                float* attn_g = (float*) attn.p;
-                if (kv && swa && gpos + n > kv->window) {
-                    basalt::kernels::gqa_window_attn((float*) qo.p, kc_ptr, vc_ptr, nh, nkv, HD, gpos, n, gpos + n,
-                                                     kv->window, kv->cap, (float*) scratch.p, scratch_cells,
-                                                     attn_g, st, false, {}, 0, true);
-                } else {
-                    basalt::kernels::gqa_prompt_attn((float*) qo.p, kc_ptr, vc_ptr, nh, nkv, gpos, n, attn_g, st,
-                                                     {}, nullptr, 0, {}, HD);
+                // Keep KV writes within one row group so the SWA ring retains its visible history.
+                for (int r0 = 0; r0 < n; r0 += kStep35MmvqCols) {
+                    const int rows = std::min(kStep35MmvqCols, n - r0);
+                    const int64_t gpos = pos0 + a0 + r0;
+                    float* qo_g = (float*) qo.p + (size_t) r0 * (size_t) qdim;
+                    float* attn_g = (float*) attn.p + (size_t) r0 * (size_t) qdim;
+                    basalt::kernels::attn_qk_prepare((const float*) q.p + (size_t) r0 * (size_t) qdim,
+                                                     (const float*) k.p + (size_t) r0 * (size_t) kvdim,
+                                                     (const float*) v.p + (size_t) r0 * (size_t) kvdim,
+                                                     (const float*) qn->ptr, (const float*) kn->ptr, p.geo.rms_eps, rope,
+                                                     (const int32_t*) d_pos.p + (size_t) (a0 + r0) * 3, rows, nh, nkv, qo_g, kc_ptr,
+                                                     vc_ptr, gpos, st, HD, false, kv && swa ? kv->cap : 0);
+                    if (kv && swa && gpos + rows > kv->window) {
+                        // the ring wraps (or the window's low bound cuts the cache): the window kernel reads it
+                        basalt::kernels::gqa_window_attn(qo_g, kc_ptr, vc_ptr, nh, nkv, HD, gpos, rows, gpos + rows, kv->window,
+                                                         kv->cap, (float*) scratch.p, scratch_cells, attn_g, st, false, {},
+                                                         0, true);
+                    } else {
+                        // the whole visible range is contiguous from cell 0 (a full layer, or a SWA layer before its wrap)
+                        basalt::kernels::gqa_prompt_attn(qo_g, kc_ptr, vc_ptr, nh, nkv, gpos, rows, attn_g, st, {}, nullptr, 0,
+                                                         {}, HD);
+                    }
                 }
                 kernels::head_gate_scale((float*) attn.p, (const float*) gate.p, n, nh, HD, st);
                 quantize_rows((const float*) attn.p, xq2.p, qdim, n, st);
@@ -728,6 +737,8 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
             if (T > 1 && tier_l && !use_cpu && !prefix &&
                 basalt::kernels::native_expert_supported(el->gu_type, el->d_type, D, FF)) {
                 grp_layout = basalt::kernels::native_expert_layout(el->gu_type, el->d_type, D, FF, clamp_exp);
+                grp_layout.exact_mmvq = (el->gu_type == 11 || el->gu_type == 12) &&
+                                        (el->d_type == 11 || el->d_type == 12);
                 grouped = true;
             }
             if (grouped) {
@@ -805,7 +816,7 @@ bool run_forward(const Pack& p, const std::map<std::string, DevTensor>& dense, c
                                                                        (const int32_t*) grp_start_d.p, (const int32_t*) ngroups_d.p,
                                                                        (const int32_t*) ent_dst_d.p, (const int32_t*) ent_tok_d.p,
                                                                        n_groups, n_entries, xq.p, scratch_d.p,
-                                                                       (float*) y_entries.p, st);
+                                                                       (float*) y_entries.p, st, 0, /*clamp_after_silu=*/true);
                     } else {
                         basalt::kernels::native_expert_grouped(grp_layout, (const unsigned long long*) grp_ptr_d.p,
                                                                (const int32_t*) grp_start_d.p, (const int32_t*) ngroups_d.p,
@@ -1054,13 +1065,8 @@ bool ForwardWorkspace::reserve(int device, size_t bytes, std::string& err) {
     return true;
 }
 
-void ForwardWorkspace::release(int device) {
-    auto it = arenas_.find(device);
-    if (it == arenas_.end() || !it->second || !it->second->base) return;
-    core::OnDevice here(device);
-    cudaFree(it->second->base);
-    it->second->base = nullptr;
-    it->second->used = 0;
+void ForwardWorkspace::transfer_to(int device, ForwardWorkspace& target) {
+    target.arenas_.insert(arenas_.extract(device));
 }
 
 bool ForwardWorkspace::allocate(size_t bytes, void** out, std::string& err) {

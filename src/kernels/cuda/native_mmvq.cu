@@ -2069,7 +2069,52 @@ void small_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_mmvq<Weight, Qi>(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+template<bool Q3>
+__global__ void grouped_k_exact(const unsigned long long* groups, const int32_t* starts, const int32_t* count,
+                                const int32_t* input_rows, const int32_t* output_rows, const Q81Block* input,
+                                float* output, size_t weight_offset, int n_in, int n_out) {
+    using Block = std::conditional_t<Q3, Q3KBlock, Q4KBlock>;
+    const int lane = threadIdx.x % WARP;
+    const int row = blockIdx.x * WARPS + threadIdx.x / WARP;
+    if (row >= n_out) return;
+    const int blocks = n_in / 256;
+    for (int group = blockIdx.y; group < *count; group += gridDim.y) {
+        const auto* weights = reinterpret_cast<const Block*>(groups[group] + weight_offset) + (size_t) row * blocks;
+        for (int entry = starts[group]; entry < starts[group + 1]; ++entry) {
+            const auto* x = input + (size_t) (input_rows ? input_rows[entry] : entry) * (n_in / 32);
+            float sum = 0.0f;
+            // Replay each reference warp's independent chain, then fold the chains in reference order.
+            for (int warp = 0; warp < WARPS; ++warp) {
+                float partial = 0.0f;
+                for (int k = 2 * warp + lane / 16; k < blocks; k += 2 * WARPS) {
+                    if constexpr (Q3) partial += q3_q8_dot(weights + k, x + k * 8, lane % 16);
+                    else partial += q4_q8_dot(weights + k, x + k * 8, 2 * (lane % 16));
+                }
+                sum = warp == 0 ? partial : sum + partial;
+            }
+            sum = warp_sum(sum);
+            if (lane == 0) output[(size_t) (output_rows ? output_rows[entry] : entry) * n_out + row] = sum;
+        }
+    }
+}
+
 } // namespace
+
+void native_mmvq_grouped_k(int type, const unsigned long long* groups, const int32_t* starts,
+                           const int32_t* count, int capacity, const int32_t* input_rows,
+                           const int32_t* output_rows, const void* input, float* output,
+                           size_t weight_offset, int n_in, int n_out, void* stream) {
+    const dim3 grid((n_out + WARPS - 1) / WARPS, capacity);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* x = static_cast<const Q81Block*>(input);
+    if (type == 11)
+        grouped_k_exact<true><<<grid, WARPS * WARP, 0, s>>>(groups, starts, count, input_rows, output_rows,
+                                                          x, output, weight_offset, n_in, n_out);
+    else
+        grouped_k_exact<false><<<grid, WARPS * WARP, 0, s>>>(groups, starts, count, input_rows, output_rows,
+                                                           x, output, weight_offset, n_in, n_out);
+    launch_check();
+}
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }

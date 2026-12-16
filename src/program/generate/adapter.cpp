@@ -465,6 +465,11 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.route = o.route;
         lreq.kv_resident = o.kv_resident;
         lreq.kv_pool = o.kv_pool;
+        lreq.step35_chunk = o.step35_chunk;
+        lreq.step35_cpu_pool = o.step35_cpu_pool;
+        lreq.step35_tier_pct = o.step35_tier_pct;
+        lreq.step35_pipeline = o.step35_pipeline;
+        lreq.step35_promote = o.step35_promote;
         lreq.diag_rows = o.diag_rows;
         const basalt::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);
