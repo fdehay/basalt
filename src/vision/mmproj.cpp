@@ -206,6 +206,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
                           kv.count("clip.vision.projector.scale_factor") ? int_param("clip.vision.projector.scale_factor", 2, false) : 2,
                           false);
     hp_.min_pixels = int_param("clip.vision.image_min_pixels", 0, false);
+    hp_.longest_edge = int_param("clip.vision.preproc_image_size", 0, false);
     projector_ = projector;
     hp_.proj = int_param("clip.vision.projection_dim", 0);
     hp_.eps = (float) num("clip.vision.attention.layer_norm_epsilon", 1e-6, false);

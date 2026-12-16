@@ -110,7 +110,30 @@ model::Result StepSession::prepare() {
     return {};
 }
 
-model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos, bool want_logits, const DeviceSample* sample) {
+model::Result StepSession::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& count,
+                                      model::ImageGrid& grid) {
+    return model_.encode_image(data, bytes, rows, count, grid);
+}
+
+model::Result StepSession::prefill_embeddings(const float* rows, int count, int64_t pos, model::ImageGrid) {
+    if (!rows || count <= 0 || pos != pos_) return {model::Status::Error, "step35: invalid image embedding span"};
+    if (pos < 0 || count > max_context_ - pos) return {model::Status::Refused, "step35: the context is full"};
+    const size_t width = (size_t) model_.pack().geo.n_embd;
+    // The forward's boundary split also advances the token pointer, even when using supplied embeddings.
+    const int chunk = model_.chunk_rows();
+    const std::vector<int32_t> placeholders((size_t) std::min(count, chunk));
+    for (int done = 0; done < count;) {
+        const int n = std::min(count - done, chunk);
+        const std::vector<float> block(rows + (size_t) done * width, rows + (size_t) (done + n) * width);
+        const auto result = run_tokens(placeholders.data(), n, pos + done, false, nullptr, &block);
+        if (!result.ok()) return result;
+        done += n;
+    }
+    return {};
+}
+
+model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos, bool want_logits,
+                                     const DeviceSample* sample, const std::vector<float>* embeddings) {
     if (n < 1 || n > model_.chunk_rows())
         return {model::Status::Error, "step35: a step takes 1.." + std::to_string(model_.chunk_rows()) + " tokens"};
     if (pos < 0 || pos + n > max_context_) return {model::Status::Refused, "step35: the context is full"};
@@ -130,7 +153,8 @@ model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos,
             for (int l = 0; l < model_.pack().geo.n_layers; ++l)
                 if (model_.pack().geo.is_moe(l)) tiers[(size_t) l] = model_.tier_for_device(layer_devices_[(size_t) l]);
             if (!forward_step(model_.pack(), model_.dense(), kv_, model_.experts().data(), tokens, n, pos, logits, err,
-                              model_.tier(), &layer_devices_, &tiers, &workspace_, want_logits, sample, model_.cpu_pool()))
+                              model_.tier(), &layer_devices_, &tiers, &workspace_, want_logits, sample, model_.cpu_pool(),
+                              0, -1, embeddings))
                 return {model::Status::Error, "step35: " + err};
         }
         logits_ = std::move(logits);

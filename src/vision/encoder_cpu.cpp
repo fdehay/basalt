@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "basalt/platform/compiler.hpp"
+#include "basalt/artifact/dequant.hpp"
 
 #include "gemm_cpu.hpp"
 #include "hy4_weights.hpp"
@@ -111,6 +112,11 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
     threads_ = threads > 0 ? threads : (int) std::max(1u, std::thread::hardware_concurrency());
     round_ = round_bf16;
     const Hparams& h = mp.hp();
+    if (mp.projector() == "step3vl") {
+        if (!init_step3vl(mp, err)) return false;
+        mp_ = &mp;
+        return true;
+    }
     if (mp.find("v.class_embd")) {
         if (!init_cls(mp, err)) return false;
         mp_ = &mp;
@@ -199,6 +205,193 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
             return false;
     }
     mp_ = &mp;
+    return true;
+}
+
+bool CpuEncoder::init_step3vl(const Mmproj& mp, std::string& err) {
+    const Hparams& h = mp.hp();
+    if (h.image_size != 728 || h.patch != 14 || h.embd != 1536 || h.ffn != 8960 || h.heads != 16 ||
+        h.layers != 47 || h.merge != 4 || h.proj != 4096) {
+        err = "unexpected Step3VL projector geometry";
+        return false;
+    }
+    const auto f32 = [&](const std::string& name, int64_t n) {
+        const auto* tensor = mp.need(name, 0, n, err);
+        return tensor ? static_cast<const float*>(tensor->data) : nullptr;
+    };
+    const auto f16 = [&](const std::string& name, int64_t n) {
+        const auto* tensor = mp.need(name, 1, n, err);
+        return tensor ? static_cast<const uint16_t*>(tensor->data) : nullptr;
+    };
+    const int64_t E = h.embd, F = h.ffn, edge = h.image_size / h.patch;
+    step_patch_ = f16("v.patch_embd.weight", E * 3 * h.patch * h.patch);
+    pos_ = f32("v.position_embd.weight", E * edge * edge);
+    postw_ = f32("v.pre_ln.weight", E);
+    postb_ = f32("v.pre_ln.bias", E);
+    wm0_ = f16("mm.0.weight", 18 * E * E);
+    wm2_ = f16("mm.1.weight", 72 * E * E);
+    bm0_ = mp.find("mm.0.bias") ? f32("mm.0.bias", 2 * E) : nullptr;
+    bm2_ = mp.find("mm.1.bias") ? f32("mm.1.bias", 4 * E) : nullptr;
+    step_project_ = f16("mm.model.fc.weight", 4 * E * h.proj);
+    layers_.resize(h.layers);
+    for (int l = 0; l < h.layers && err.empty(); ++l) {
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        auto& layer = layers_[l];
+        layer.ln1w = f32(p + "ln1.weight", E); layer.ln1b = f32(p + "ln1.bias", E);
+        layer.ln2w = f32(p + "ln2.weight", E); layer.ln2b = f32(p + "ln2.bias", E);
+        layer.wqkv = f16(p + "attn_qkv.weight", 3 * E * E); layer.bqkv = f32(p + "attn_qkv.bias", 3 * E);
+        layer.wo = f16(p + "attn_out.weight", E * E); layer.bo = f32(p + "attn_out.bias", E);
+        layer.wup = f16(p + "ffn_up.weight", E * F); layer.bup = f32(p + "ffn_up.bias", F);
+        layer.wdown = f16(p + "ffn_down.weight", E * F); layer.bdown = f32(p + "ffn_down.bias", E);
+        layer.ls1 = f32(p + "ls1.weight", E); layer.ls2 = f32(p + "ls2.weight", E);
+    }
+    return err.empty();
+}
+
+namespace {
+
+// Widen one panel at a time; the projector mapping remains the only full copy of the weights.
+void step3vl_gemm(const float* x, const uint16_t* w, float* y, int rows, int outs, int ins, int threads) {
+    constexpr int width = 256;
+    std::vector<float> input((size_t) rows * ins), weights((size_t) width * ins), output((size_t) rows * width);
+    parallel_for(threads, rows, [&](int first, int end) {
+        for (size_t i = (size_t) first * ins; i < (size_t) end * ins; ++i) input[i] = f16_round(x[i]);
+    });
+    for (int start = 0; start < outs; start += width) {
+        const int n = std::min(width, outs - start);
+        for (size_t i = 0; i < (size_t) n * ins; ++i) weights[i] = fp16_to_fp32(w[(size_t) start * ins + i]);
+        gemm_f32w(input.data(), weights.data(), output.data(), rows, n, ins, threads);
+        for (int row = 0; row < rows; ++row)
+            std::copy_n(output.data() + (size_t) row * n, n, y + (size_t) row * outs + start);
+    }
+}
+
+std::vector<float> step3vl_downsample(const std::vector<float>& x, int edge, int channels,
+                                      const uint16_t* weights, const float* bias, int threads) {
+    const int side = (edge + 1) / 2, rows = side * side;
+    const int inputs = channels * 9, outputs = channels * 2;
+    std::vector<float> columns((size_t) rows * inputs), result((size_t) rows * outputs);
+    parallel_for(threads, rows, [&](int begin, int end) {
+        for (int row = begin; row < end; ++row)
+            for (int dy = 0; dy < 3; ++dy)
+                for (int dx = 0; dx < 3; ++dx) {
+                    const int sy = 2 * (row / side) + dy - 1, sx = 2 * (row % side) + dx - 1;
+                    if (sx < 0 || sx >= edge || sy < 0 || sy >= edge) continue;
+                    for (int c = 0; c < channels; ++c)
+                        columns[(size_t) row * inputs + c * 9 + dy * 3 + dx] = x[((size_t) sy * edge + sx) * channels + c];
+                }
+    });
+    step3vl_gemm(columns.data(), weights, result.data(), rows, outputs, inputs, threads);
+    if (bias)
+        for (size_t i = 0; i < result.size(); ++i) result[i] += bias[i % outputs];
+    return result;
+}
+
+}  // namespace
+
+bool CpuEncoder::encode_step3vl(const Step3VLImage& view, std::vector<float>& out, const TapFn& tap) {
+    if (!mp_ || mp_->projector() != "step3vl") return false;
+    const auto& hp = mp_->hp();
+    if (view.size.w != view.size.h || (view.size.w != hp.image_size && view.size.w != 504) ||
+        view.rgb.size() != 3 * (size_t) view.size.w * view.size.h) return false;
+    const int base_edge = hp.image_size / hp.patch, edge = view.size.w / hp.patch, n = edge * edge;
+    const int P = hp.patch, T = threads_;
+    const int E = hp.embd, H = hp.heads, D = E / H, F = hp.ffn, input = 3 * P * P;
+    std::vector<float> patches((size_t) n * input), x((size_t) n * E), h(x.size()), tmp(x.size());
+    parallel_for(T, n, [&](int begin, int end) {
+        for (int t = begin; t < end; ++t)
+            for (int c = 0; c < 3; ++c)
+                for (int y = 0; y < P; ++y)
+                    for (int col = 0; col < P; ++col) {
+                        const int py = t / edge * P + y, px = t % edge * P + col;
+                        patches[(size_t) t * input + (c * P + y) * P + col] = view.rgb[3 * ((size_t) py * view.size.w + px) + c];
+                    }
+    });
+    step3vl_gemm(patches.data(), step_patch_, x.data(), n, E, input, T);
+    if (edge == base_edge) {
+        for (size_t i = 0; i < x.size(); ++i) x[i] += pos_[i];
+    } else {
+        // Antialiased bilinear interpolation of the native position grid onto the detail-crop grid.
+        const float scale = (float) edge / base_edge, support = 1.f / scale;
+        parallel_for(T, n, [&](int begin, int end) {
+            for (int t = begin; t < end; ++t) {
+                const float y = (t / edge + 0.5f) / scale, col = (t % edge + 0.5f) / scale;
+                const int y0 = std::max(0, (int) (y - support + 0.5f));
+                const int y1 = std::min(base_edge, (int) (y + support + 0.5f));
+                const int x0 = std::max(0, (int) (col - support + 0.5f));
+                const int x1 = std::min(base_edge, (int) (col + support + 0.5f));
+                float total = 0.f;
+                float* row = h.data() + (size_t) t * E;
+                for (int sy = y0; sy < y1; ++sy)
+                    for (int sx = x0; sx < x1; ++sx) {
+                        const float wy = std::max(0.f, 1.f - fabsf((sy - y + 0.5f) * scale));
+                        const float wx = std::max(0.f, 1.f - fabsf((sx - col + 0.5f) * scale));
+                        const float w = wx * wy;
+                        const float* p = pos_ + ((size_t) sy * base_edge + sx) * E;
+                        for (int c = 0; c < E; ++c) row[c] += p[c] * w;
+                        total += w;
+                    }
+                for (int c = 0; c < E; ++c) x[(size_t) t * E + c] += row[c] / total;
+            }
+        });
+    }
+    if (tap) tap("pos_embed", x.data(), x.size());
+    layer_norm(x.data(), postw_, postb_, h.data(), n, E, hp.eps, T);
+    x.swap(h);
+    if (tap) tap("pre_ln", x.data(), x.size());
+
+    const int pairs = D / 4;
+    std::vector<float> rc((size_t) edge * pairs), rs(rc.size());
+    for (int p = 0; p < edge; ++p)
+        for (int j = 0; j < pairs; ++j) {
+            const float angle = p * powf(10000.f, -(float) j / pairs);
+            rc[(size_t) p * pairs + j] = cosf(angle);
+            rs[(size_t) p * pairs + j] = sinf(angle);
+        }
+    std::vector<float> qkv(3 * x.size()), att(x.size()), keys(x.size()), values(x.size()), ffn((size_t) n * F);
+    for (int l = 0; l < hp.layers; ++l) {
+        const Layer& layer = layers_[l];
+        layer_norm(x.data(), layer.ln1w, layer.ln1b, h.data(), n, E, hp.eps, T);
+        step3vl_gemm(h.data(), layer.wqkv, qkv.data(), n, 3 * E, E, T);
+        parallel_for(T, n, [&](int begin, int end) {
+            for (int t = begin; t < end; ++t) {
+                float* row = qkv.data() + (size_t) t * 3 * E;
+                for (int i = 0; i < 3 * E; ++i) row[i] += layer.bqkv[i];
+                for (int head = 0; head < 2 * H; ++head)
+                    for (int axis = 0; axis < 2; ++axis) {
+                        const int p = axis == 0 ? t % edge : t / edge;
+                        float* v = row + head * D + axis * (D / 2);
+                        for (int j = 0; j < pairs; ++j) {
+                            const float cs = rc[(size_t) p * pairs + j], sn = rs[(size_t) p * pairs + j];
+                            const float a = v[2 * j], b = v[2 * j + 1];
+                            v[2 * j] = a * cs - b * sn;
+                            v[2 * j + 1] = a * sn + b * cs;
+                        }
+                    }
+            }
+        });
+        attend_all(qkv.data(), n, E, H, 1.f / sqrtf((float) D), keys, values, att.data(), T);
+        step3vl_gemm(att.data(), layer.wo, tmp.data(), n, E, E, T);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += (tmp[i] + layer.bo[i % E]) * layer.ls1[i % E];
+        if (tap) tap("ffn_inp." + std::to_string(l), x.data(), x.size());
+        layer_norm(x.data(), layer.ln2w, layer.ln2b, h.data(), n, E, hp.eps, T);
+        step3vl_gemm(h.data(), layer.wup, ffn.data(), n, F, E, T);
+        parallel_for(T, n, [&](int begin, int end) {
+            for (size_t i = (size_t) begin * F; i < (size_t) end * F; ++i) {
+                const float a = f16_round(ffn[i] + layer.bup[i % F]);
+                ffn[i] = f16_round(a * (1.f / (1.f + expf(-1.702f * a))));
+            }
+        });
+        step3vl_gemm(ffn.data(), layer.wdown, tmp.data(), n, E, F, T);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += (tmp[i] + layer.bdown[i % E]) * layer.ls2[i % E];
+        if (tap) tap("layer_out." + std::to_string(l), x.data(), x.size());
+    }
+    auto down = step3vl_downsample(x, edge, E, wm0_, bm0_, T);
+    down = step3vl_downsample(down, (edge + 1) / 2, 2 * E, wm2_, bm2_, T);
+    const int rows = (int) (down.size() / (4 * E));
+    out.resize((size_t) rows * hp.proj);
+    step3vl_gemm(down.data(), step_project_, out.data(), rows, hp.proj, 4 * E, T);
+    if (tap) tap("out", out.data(), out.size());
     return true;
 }
 

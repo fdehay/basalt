@@ -453,7 +453,7 @@ if(BASALT_MODEL_STEP35)
 add_library(model_step35 STATIC src/models/step35/adapter.cpp src/models/step35/pack.cpp src/models/step35/model.cpp src/models/step35/session.cpp
     src/models/step35/forward.cpp src/models/step35/expert_tier.cpp src/models/step35/kernels/ops.cu)
 target_include_directories(model_step35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-target_link_libraries(model_step35 PUBLIC model tokenizer serve_shared engine_session core kernels ${_gpu_runtime_target})
+target_link_libraries(model_step35 PUBLIC model tokenizer serve_shared engine_session core kernels vision_core ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # Step-3.7-Flash metadata rules: the real shard when present (skipped otherwise), and a synthetic truncated header (no GPU)
   add_executable(step35_meta_test src/models/step35/meta_test.cpp)

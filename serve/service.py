@@ -1462,7 +1462,15 @@ class Service:
         if force and kwargs.get("enable_thinking", True) is False:
             ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
         if images:
-            ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
+            counts = [r for r in results if isinstance(r, int)]
+            expand_records = getattr(self.dialect, "expand_image_records", None)
+            if expand_records is None:
+                ids = self._expand_images(ids, counts)
+            else:
+                try:
+                    ids = expand_records(ids, counts, self.tok, self.embeddings.path)
+                except ValueError as e:
+                    _refuse_images(str(e))
         return self._fit(ids, kwargs, max_new)
 
     def _encode_media(self, media, images, videos, image_access) -> list:
