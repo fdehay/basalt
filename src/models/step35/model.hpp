@@ -80,7 +80,7 @@ public:
         return it == tiers_.end() ? nullptr : it->second.get();
     }
     /// The CPU expert pool for misses the tier does not hold (null: misses are copied to the GPU as before).
-    /// Created in ensure_tier() when BASALT_STEP35_CPU_POOL names a worker count (> 0).
+    /// Created in ensure_tier() with the resolved CPU expert worker count.
     basalt::kernels::cpu::ExpertPool* cpu_pool() const { return cpu_pool_.get(); }
     /// The card each layer runs on (a two-card split; all zero on one card).
     const std::vector<int>& layer_devices() const { return layer_device_; }
@@ -94,7 +94,6 @@ public:
     }
 
     int chunk_rows() const { return chunk_rows_; }
-    bool pipeline() const { return pipeline_; }
 
 protected:
     // ---- gpu-mode split: the layer bytes (weights + KV) and the cards' room; the cut comes from the shares.
@@ -103,9 +102,8 @@ protected:
     std::string split_part(size_t card) const override { (void) card; return {}; }
 
 private:
-    int chunk_rows_ = 8, pool_workers_ = 12, tier_pct_ = 95;
+    int chunk_rows_ = 8, pool_workers_ = 0;
     int vision_gpu_ = -1;
-    bool pipeline_ = false, promote_ = true;
     std::unique_ptr<vision::Mmproj> vision_projector_;
     vision::CpuEncoder vision_encoder_;
     Pack pack_;
@@ -121,6 +119,7 @@ private:
     std::vector<int> layer_device_;     ///< [layer] the card that runs it
     int split_context_ = 4096;            ///< the context split_spec sizes KV for
     int split_reserve_mib_ = 0;           ///< the main card reserve split_spec leaves
+    int secondary_reserve_mib_ = 0;
     int dense_file_ = -1;               ///< the plan's index for fd_ (set by plan)
     std::unique_ptr<basalt::kernels::cpu::ExpertPool> cpu_pool_;  ///< last: destroyed first, before experts_/tiers_
 };

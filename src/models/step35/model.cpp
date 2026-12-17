@@ -8,6 +8,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -271,14 +272,25 @@ bool StepModel::ensure_tier(std::string& err) {
                 err = "step35 tier: cannot size the VRAM cache";
                 return false;
             }
-            const int pct = tier_pct_;
-            slots = (int) std::max<uint64_t>(64, std::min<uint64_t>(2048, (uint64_t) free_b * pct / 100 / blob));
+            const int reserve_mib = d == 0 ? split_reserve_mib_ : secondary_reserve_mib_;
+            const uint64_t reserve = (uint64_t) reserve_mib << 20;
+            const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
+            int routed_layers = 0;
+            for (int l = 0; l < pack_.geo.n_layers; ++l)
+                if (pack_.geo.is_moe(l) && (layer_device_.empty() ? 0 : layer_device_[(size_t) l]) == d)
+                    ++routed_layers;
+            slots = (int) std::min<uint64_t>(budget / blob, (uint64_t) routed_layers * pack_.geo.n_expert);
+            if (slots < 64) {
+                err = "step35 tier: fewer than 64 expert slots fit on device " + std::to_string(d) +
+                      " after the VRAM reserve";
+                return false;
+            }
             basalt::log::info("basalt step35",
-                              "expert tier device %d: %d slots, %.2f GiB (%.2f GiB free, %d%% used, blob %.2f MiB)",
+                              "expert tier device %d: %d slots, %.2f GiB (%.2f GiB free, %d MiB reserve, blob %.2f MiB)",
                               d, slots, slots * (double) blob / (1024.0 * 1024.0 * 1024.0),
-                              free_b / (1024.0 * 1024.0 * 1024.0), pct, blob / (1024.0 * 1024.0));
+                              free_b / (1024.0 * 1024.0 * 1024.0), reserve_mib, blob / (1024.0 * 1024.0));
         }
-        auto tier = std::make_unique<Step35ExpertTier>(pack_, experts_, slots, err, promote_);
+        auto tier = std::make_unique<Step35ExpertTier>(pack_, experts_, slots, err);
         if (!tier->ok()) return false;
         tiers_[d] = std::move(tier);
     }
@@ -292,16 +304,12 @@ model::Result StepModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     std::string err;
     if (!open(req.paths.front(), err)) return {model::Status::Error, "step35: " + err};
     vision_projector_.reset();
-    vision_gpu_ = req.step35_vision_gpu;
-    if (vision_gpu_ >= 0 && (!req.vision || vision_gpu_ >= (int) req.gpus.cards.size()))
-        return {model::Status::Refused, "step35: --step35-vision-gpu needs vision and an active CUDA device index"};
     if (req.vision) {
-        if (vision_gpu_ == -2)
-            vision_gpu_ = req.gpus.cards.size() == 2 ? 1 : 0;
+        vision_gpu_ = req.gpus.cards.size() == 2 ? 1 : 0;
         if (pack_.vision_range.empty()) return {model::Status::Refused, "step35: this pack has no vision projector"};
         auto projector = std::make_unique<vision::Mmproj>();
         if (!projector->open(pack_.vision_range, err, "step3vl") ||
-            !vision_encoder_.init(*projector, req.pool_workers, false, false, err))
+            !vision_encoder_.init(*projector, 0, false, false, err))
             return {model::Status::Error, "step35 vision: " + err};
         vision_projector_ = std::move(projector);
     }
@@ -312,18 +320,16 @@ model::Result StepModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         return text ? std::atoi(text) : fallback;
     };
     chunk_rows_ = std::clamp(setting(req.step35_chunk, "BASALT_STEP35_CHUNK", 8), 1, kStep35MaxStep);
-    pool_workers_ = setting(req.step35_cpu_pool, "BASALT_STEP35_CPU_POOL", 12);
-    tier_pct_ = std::clamp(setting(req.step35_tier_pct, "BASALT_STEP35_TIER_PCT", 95), 10, 98);
-    pipeline_ = setting(req.step35_pipeline, "BASALT_STEP35_PIPELINE", 0) == 1 && req.gpus.cards.size() == 2;
-    promote_ = setting(req.step35_promote, "BASALT_STEP35_PROMOTE", 1) != 0;
-    basalt::log::info("basalt step35", "chunk=%d cpu_pool=%d tier_pct=%d pipeline=%d promote=%d",
-                      chunk_rows_, pool_workers_, tier_pct_, pipeline_, promote_);
+    pool_workers_ = basalt::kernels::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, req.pool_affinity);
+    if (req.expert_cache > 0) tier_slots_ = req.expert_cache;
+    basalt::log::info("basalt step35", "chunk=%d cpu_pool=%d", chunk_rows_, pool_workers_);
 
     // One card, or a two-card layer split (the second card takes the upper layers). The expert tier follows the
     // layers; the head and the embedding stay on the main card. The standard SplitHooks cut chooses the split from
     // the layer bytes and the cards' room; --diag-gpu-cut and --diag-gpu-same are its diagnostics.
     split_context_ = req.max_context > 0 ? (int) std::min<int64_t>(req.max_context, 1 << 30) : 4096;
-    split_reserve_mib_ = req.vram_reserve_mib;
+    split_reserve_mib_ = req.vram_reserve_mib > 0 ? req.vram_reserve_mib : program::kDefaultVramReserveMib;
+    secondary_reserve_mib_ = std::max(req.peer_reserve_mib, 0);
     layer_device_.assign((size_t) pack_.geo.n_layers, 0);
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() >= 2) {
         if (!split_open(req.gpus, err)) return {model::Status::Error, "step35: " + err};
@@ -399,12 +405,11 @@ model::SplitSpec StepModel::split_spec(const model::GpuCards& c) const {
         const int64_t cells = pack_.geo.is_swa[(size_t) l] ? pack_.geo.window + 8 : ctx;
         s.layer[(size_t) l] += (uint64_t) (2 * cells * pack_.geo.n_head_kv[(size_t) l] * 128 * sizeof(uint16_t));
     }
-    const uint64_t reserve = (uint64_t) std::max(split_reserve_mib_, 0) << 20;
     for (size_t i = 0; i < c.cards.size(); ++i) {
         core::OnDevice here(c.cards[i].device);
         size_t free_b = 0, total_b = 0;
         const uint64_t free_now = core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
-        const uint64_t keep = i == 0 ? reserve : 0;   // --vram-reserve-mib is the main card's
+        const uint64_t keep = (uint64_t) (i == 0 ? split_reserve_mib_ : secondary_reserve_mib_) << 20;
         s.room[i] = free_now > keep ? free_now - keep : 0;
     }
     return s;

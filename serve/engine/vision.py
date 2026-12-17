@@ -726,7 +726,7 @@ class EngineVision(Vision):
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
                 if jobs:
-                    timeout = getattr(self, "encode_timeout", None)
+                    timeout = self.encode_timeout
                     lines = self.engine.encode_images(jobs, timeout=timeout) if timeout else self.engine.encode_images(jobs)
                     for k, (_, part), line in zip(todo, jobs, lines):
                         n = int(line.split()[1])              # an ERR line raises here, as it did before
@@ -868,8 +868,8 @@ def vision_item(vision: dict | None, cfg: dict) -> str | None:
     """The startup item for image input: where the encoder runs; None when it is off."""
     if not vision:
         return None
-    if cfg.get("arch") == "step35" and vision.get("mode") == "dynamic":
-        return "vision=step35"
+    if label := vision.get("startup_label"):
+        return label
     gpu = vision_card(vision.get("mode") or "cpu")
     if gpu is not None:
         return f"vision=gpu{gpu}"

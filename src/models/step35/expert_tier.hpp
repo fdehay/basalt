@@ -28,7 +28,7 @@ public:
 
     /// `host` is the pack's experts section in host memory (it must outlive the tier). `slots` is the number of VRAM
     /// blobs; at least 64 (one 8-row step's experts) are needed. False with `err` when the slots cannot be allocated.
-    Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>& host, int slots, std::string& err, bool promote = true);
+    Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>& host, int slots, std::string& err);
     ~Step35ExpertTier();
     Step35ExpertTier(const Step35ExpertTier&) = delete;
     Step35ExpertTier& operator=(const Step35ExpertTier&) = delete;
@@ -91,12 +91,8 @@ private:
     uint64_t clock_ = 0;
     uint64_t steps_ = 0;
     uint64_t token_ = 0;              ///< forwards begun (== tokens at decode, where the CPU path runs)
-    bool promote_ = false;            ///< BASALT_STEP35_PROMOTE: admit CPU misses only after they earn a slot
-    int floor_ = 0;                   ///< BASALT_STEP35_TIER_FLOOR: per-layer residency floor (0 = off)
-    std::vector<int> layer_slots_;    ///< [layer] resident slots (floors victim selection)
     std::vector<uint16_t> cpu_uses_;  ///< [layer * n_expert + expert] CPU uses since the last earn (promotion)
     std::vector<uint64_t> last_miss_; ///< [layer * n_expert + expert] token + 1 of the previous miss (0 = never)
-    bool lfu_ = true;          ///< frequency-with-aging replacement instead of LRU
     bool ok_ = false;
     Stats stats_;
 };

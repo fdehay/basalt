@@ -72,11 +72,6 @@ public:
             return true;
         };
         if (a == "--step35-chunk") return read(o.step35_chunk, 1, kStep35MaxStep);
-        if (a == "--step35-cpu-pool") return read(o.step35_cpu_pool, 0, 256);
-        if (a == "--step35-tier-pct") return read(o.step35_tier_pct, 10, 98);
-        if (a == "--step35-pipeline") return read(o.step35_pipeline, 0, 1);
-        if (a == "--step35-vision-gpu") return read(o.step35_vision_gpu, -1, 1);
-        if (a == "--step35-promote") return read(o.step35_promote, 0, 1);
         if (a == "--kv") {
             o.kv = args.next("--kv");
             return true;

@@ -17,6 +17,7 @@ namespace basalt::program {
 
 /// The context of every model without --max-context.
 inline constexpr int64_t kDefaultContext = 8192;
+inline constexpr int kDefaultVramReserveMib = 700;
 
 /// The flags every model takes.
 struct CommonOptions {
@@ -61,9 +62,7 @@ struct CommonOptions {
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = "direct";
-    int step35_chunk = -1, step35_cpu_pool = -1, step35_tier_pct = -1;
-    int step35_pipeline = -1, step35_promote = -1;
-    int step35_vision_gpu = -2;  // auto; -1 selects CPU
+    int step35_chunk = -1;
     int diag_rows = 0;
     /// --diag-gpu-cut N: diagnostic, a two-card split's second card from layer N on, whatever the shares give (0: off)
     int diag_gpu_cut = 0;
@@ -73,7 +72,7 @@ struct CommonOptions {
     std::string expert_profile;
     /// `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session and the KV state, minus
     /// this reserve for the graphs, the hit scratch and the head.
-    int vram_reserve_mib = 700;
+    int vram_reserve_mib = kDefaultVramReserveMib;
     bool vram_reserve_given = false;   // --vram-reserve-mib on the command line (no smaller automatic reserve)
     /// --grammar on|off: a request's "grammar" key is enforced on the sampled tokens (the vocabulary is read from the
     /// pack at start).  Off: the key is ignored and the decode loop pays one pointer test per window.

@@ -65,7 +65,7 @@ private:
     bool ensure_tier(std::string& err);
     model::Result run_tokens(const int32_t* tokens, int n, int64_t pos, bool want_logits = true,
                               const DeviceSample* sample = nullptr, const std::vector<float>* embeddings = nullptr);
-    /// Pipelined prefill (BASALT_STEP35_PIPELINE): chunk k stage A (card 0) overlaps chunk k-1 stage B (card 1).
+    /// Pipelined split prefill: chunk k stage A (card 0) overlaps chunk k-1 stage B (card 1).
     /// Returns nullopt to fall through to the synchronous loop. See design/step35-pipeline-design.md.
     std::optional<model::Result> prefill_pipelined(const model::PrefillRequest& r);
     model::Result prepare_sampler(const model::DecodeRequest& r, int& hist_n);

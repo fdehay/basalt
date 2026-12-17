@@ -375,6 +375,8 @@ class Step35Parser:
 
 class Step35(Dialect):
     in_engine_vision = True
+    vision_encode_timeout = 1800.0
+    vision_startup_label = "vision=step35"
     name = "step35"
     stop_texts = ("<|im_end|>",)
     reasoning_close = "</think>"

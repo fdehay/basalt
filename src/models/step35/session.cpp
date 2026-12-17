@@ -185,9 +185,7 @@ model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
         logits_rows_ = 0;
     }
     if (r.pos != pos_) return {model::Status::Error, "step35: prefill out of order"};
-    if (model_.pipeline()) {
-        if (auto res = prefill_pipelined(r); res) return *res;
-    }
+    if (auto res = prefill_pipelined(r); res) return *res;
     int done = 0;
     while (done < r.n_tokens) {
         const int n = std::min(model_.chunk_rows(), r.n_tokens - done);
@@ -207,6 +205,10 @@ model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
 }
 
 std::optional<model::Result> StepSession::prefill_pipelined(const model::PrefillRequest& r) {
+    const int cap = model_.chunk_rows();
+    const int min_overlap_rows = 768;
+    // Tiny caps cannot amortize the extra transfer and scheduling work of the pipeline.
+    if (cap < min_overlap_rows || r.n_tokens < 2 * min_overlap_rows) return std::nullopt;
     // Applicability: exactly two cards with one contiguous layer boundary (the standard 2-card split),
     // at least two chunks (nothing to overlap with one), and no single-row chunk (CPU-pool dispatch from
     // two threads is unproven). Anything else falls through to the synchronous loop.
@@ -227,13 +229,10 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
     if (splitL <= 0 || d1 == d0) return std::nullopt;
     for (int l = splitL; l < n_layers; ++l)
         if (layer_devices_[(size_t) l] != d1) return std::nullopt;
-    const int cap = model_.chunk_rows();
-    const int min_overlap_rows = 768;
     // Balance the pipeline stages' input chunks instead of leaving a tiny final chunk. For a request
     // that fits in one configured step, split it only when both chunks have enough work to overlap.
     int count = 1 + (r.n_tokens - 1) / cap;
-    if (count == 1 && r.n_tokens >= 2 * min_overlap_rows) count = 2;
-    if (count < 2) return std::nullopt;
+    count = std::max(count, 2);
     struct Chunk {
         int done, n;
     };

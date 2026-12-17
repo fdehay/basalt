@@ -7,15 +7,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cstdlib>
 
 namespace basalt::models::step35 {
 
-Step35ExpertTier::Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>& host, int slots, std::string& err, bool promote)
+Step35ExpertTier::Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>& host, int slots, std::string& err)
     : pack_(pack), host_(host) {
-    if (const char* p = std::getenv("BASALT_STEP35_TIER_LFU")) lfu_ = std::atoi(p) != 0;
-    promote_ = promote;
-    if (const char* p = std::getenv("BASALT_STEP35_TIER_FLOOR")) floor_ = std::max(0, std::atoi(p));
     cudaGetDevice(&device_);
     uint64_t blob = 0;
     for (const ExpertLayer& e : pack.experts) blob = std::max(blob, e.blob_bytes);
@@ -35,7 +31,6 @@ Step35ExpertTier::Step35ExpertTier(const Pack& pack, const std::vector<uint8_t>&
     layer_hits_.assign((size_t) pack.geo.n_layers, 0);
     layer_misses_.assign((size_t) pack.geo.n_layers, 0);
     layer_cpu_misses_.assign((size_t) pack.geo.n_layers, 0);
-    layer_slots_.assign((size_t) pack.geo.n_layers, 0);
     cpu_uses_.assign((size_t) pack.geo.n_layers * (size_t) pack.geo.n_expert, 0);
     last_miss_.assign((size_t) pack.geo.n_layers * (size_t) pack.geo.n_expert, 0);
     if (cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -67,10 +62,10 @@ void Step35ExpertTier::begin_token() {
     for (Slot& s : slots_) s.pinned = false;
     ++clock_;
     ++token_;
-    if (promote_ && token_ % core::policy::kUseHalfLife == 0) {
+    if (token_ % core::policy::kUseHalfLife == 0) {
         for (uint16_t& u : cpu_uses_) u >>= 1;
     }
-    if (lfu_ && ++steps_ % 16 == 0) {
+    if (++steps_ % 16 == 0) {
         for (Slot& s : slots_) s.uses >>= 1;
     }
 }
@@ -193,24 +188,12 @@ int Step35ExpertTier::admit_miss(int layer, int e, const ExpertLayer* el, std::s
     }
     if (victim < 0) {
         const auto colder = [&](size_t j, size_t v) {
-            if (lfu_ && slots_[j].uses != slots_[v].uses) return slots_[j].uses < slots_[v].uses;
+            if (slots_[j].uses != slots_[v].uses) return slots_[j].uses < slots_[v].uses;
             return slots_[j].last < slots_[v].last;
         };
-        // Floors first: prefer victims from layers holding more than their floor, so a layer keeps at least
-        // `floor_` slots against a burst of admissions from other layers.
-        if (floor_ > 0) {
-            for (size_t j = 0; j < slots_.size(); ++j) {
-                if (slots_[j].pinned || slots_[j].layer < 0 ||
-                    layer_slots_[(size_t) slots_[j].layer] <= floor_)
-                    continue;
-                if (victim < 0 || colder(j, (size_t) victim)) victim = (int) j;
-            }
-        }
-        if (victim < 0) {
-            for (size_t j = 0; j < slots_.size(); ++j) {
-                if (slots_[j].pinned) continue;
-                if (victim < 0 || colder(j, (size_t) victim)) victim = (int) j;
-            }
+        for (size_t j = 0; j < slots_.size(); ++j) {
+            if (slots_[j].pinned) continue;
+            if (victim < 0 || colder(j, (size_t) victim)) victim = (int) j;
         }
     }
     if (victim < 0) {
@@ -220,7 +203,6 @@ int Step35ExpertTier::admit_miss(int layer, int e, const ExpertLayer* el, std::s
     Slot& s = slots_[(size_t) victim];
     if (s.layer >= 0) {
         index_[(size_t) s.layer * (size_t) pack_.geo.n_expert + (size_t) s.expert] = -1;
-        --layer_slots_[(size_t) s.layer];
     }
     const uint64_t off = el->offset + (uint64_t) e * el->blob_bytes;
     if (off > host_.size() || el->blob_bytes > host_.size() - off) {
@@ -239,7 +221,6 @@ int Step35ExpertTier::admit_miss(int layer, int e, const ExpertLayer* el, std::s
     s.last = ++clock_;
     s.uses = 1;
     index_[key] = victim;
-    ++layer_slots_[(size_t) layer];
     ++stats_.misses;
     ++layer_misses_[(size_t) layer];
     stats_.bytes_copied += el->blob_bytes;
@@ -321,14 +302,12 @@ bool Step35ExpertTier::admit_cpu(int layer, const int32_t* ids, int k, const uin
         const int e = ids[i];
         const size_t key = (size_t) layer * (size_t) pack_.geo.n_expert + (size_t) e;
         if (index_[key] >= 0) continue;  // admitted by an earlier entry of this layer, or already resident
-        if (promote_) {
-            const bool earn = core::policy::count_use(cpu_uses_[key]);
-            const uint64_t last = last_miss_[key];
-            last_miss_[key] = token_ + 1;
-            if (!earn && !core::policy::repeat_miss(last, token_, core::policy::kPromoteWindow)) {
-                ++stats_.deferred;  // stays CPU-only: no copy, no eviction
-                continue;
-            }
+        const bool earn = core::policy::count_use(cpu_uses_[key]);
+        const uint64_t last = last_miss_[key];
+        last_miss_[key] = token_ + 1;
+        if (!earn && !core::policy::repeat_miss(last, token_, core::policy::kPromoteWindow)) {
+            ++stats_.deferred;  // stays CPU-only: no copy, no eviction
+            continue;
         }
         if (admit_miss(layer, e, el, err) < 0) return false;
     }
