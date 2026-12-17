@@ -465,7 +465,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.route = o.route;
         lreq.kv_resident = o.kv_resident;
         lreq.kv_pool = o.kv_pool;
-        lreq.step35_chunk = o.step35_chunk;
+        lreq.step35_prefill_rows = o.step35_prefill_rows;
         lreq.diag_rows = o.diag_rows;
         const basalt::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);

@@ -245,6 +245,32 @@ bool StepModel::ensure_experts(std::string& err) {
     return true;
 }
 
+size_t StepModel::scratch_budget(int device, bool reclaim) const {
+    core::OnDevice here(device);
+    size_t free = 0, total = 0;
+    if (cudaMemGetInfo(&free, &total) != cudaSuccess) return 0;
+    size_t hold = (size_t) (device == 0 ? split_reserve_mib_ : secondary_reserve_mib_) << 20;
+    if (const auto* tier = tier_for_device(device); tier && reclaim && tier_slots_ <= 0) {
+        uint64_t blob = 0;
+        for (const auto& layer : pack_.experts) blob = std::max<uint64_t>(blob, layer.blob_bytes);
+        free += (size_t) tier->slots() * blob;
+        // A wide grouped forward may pin every expert in a layer at once.
+        hold += (size_t) pack_.geo.n_expert * blob;
+    }
+    return free > hold ? free - hold : 0;
+}
+
+bool StepModel::release_tier(int device, std::string& err) {
+    core::OnDevice here(device);
+    const auto status = cudaDeviceSynchronize();
+    if (status != cudaSuccess) {
+        err = cudaGetErrorString(status);
+        return false;
+    }
+    tiers_.erase(device);
+    return true;
+}
+
 bool StepModel::ensure_tier(std::string& err) {
     if (!ensure_experts(err)) return false;
     if (!cpu_pool_) {
@@ -314,12 +340,8 @@ model::Result StepModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         vision_projector_ = std::move(projector);
     }
 
-    const auto setting = [](int flag, const char* env, int fallback) {
-        if (flag >= 0) return flag;
-        const char* text = std::getenv(env);
-        return text ? std::atoi(text) : fallback;
-    };
-    chunk_rows_ = std::clamp(setting(req.step35_chunk, "BASALT_STEP35_CHUNK", 8), 1, kStep35MaxStep);
+    auto_prefill_ = req.step35_prefill_rows == 0;
+    chunk_rows_ = auto_prefill_ ? kStep35MaxStep : std::clamp(req.step35_prefill_rows, 1, kStep35MaxStep);
     pool_workers_ = basalt::kernels::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, req.pool_affinity);
     if (req.expert_cache > 0) tier_slots_ = req.expert_cache;
     basalt::log::info("basalt step35", "chunk=%d cpu_pool=%d", chunk_rows_, pool_workers_);

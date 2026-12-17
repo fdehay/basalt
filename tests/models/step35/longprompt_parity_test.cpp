@@ -24,6 +24,10 @@ int main(int argc, char** argv) {
     const char* pack = argv[1];
     basalt::models::step35::StepModel model;
     basalt::model::LoadRequest req;
+    const char* ce = std::getenv("PREFILL_ROWS");
+    const int lchunk = std::clamp(ce ? std::atoi(ce) : 8,
+                                  1, basalt::models::step35::kStep35MaxStep);
+    req.step35_prefill_rows = lchunk;
     req.paths = {pack};
     req.max_context = 512;
     req.sessions = 1;
@@ -61,9 +65,6 @@ int main(int argc, char** argv) {
         std::printf("longprompt prepare failed: %s\n", prep.message.c_str());
         return 1;
     }
-    const char* ce = std::getenv("BASALT_STEP35_CHUNK");
-    const int lchunk = std::clamp(ce ? std::atoi(ce) : 8,
-                                  1, basalt::models::step35::kStep35MaxStep);
     std::printf("longprompt chunk size: %d\n", lchunk);
     for (int off = 0; off < prompt_n; off += lchunk) {
         basalt::model::PrefillRequest r;

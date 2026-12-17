@@ -48,8 +48,8 @@ public:
     bool begin_layer_cpu(int layer, const int32_t* ids, int k, const uint8_t** out, uint8_t* is_cpu, void* stream,
                          std::string& err);
     /// After the CPU pool computed a layer's misses (and end_layer unpinned the slots): copy those blobs into the
-    /// tier on the copy stream, so a later token may hit them. Misses that are already resident are skipped. With
-    /// BASALT_STEP35_PROMOTE=1, only a miss that earned a slot (12 CPU uses, halved every 128 tokens, or a repeat
+    /// tier on the copy stream, so a later token may hit them. Misses that are already resident are skipped. Only
+    /// a miss that earned a slot (12 CPU uses, halved every 128 tokens, or a repeat
     /// miss within 64 tokens) is copied; the rest stays CPU-only and evicts nothing.
     bool admit_cpu(int layer, const int32_t* ids, int k, const uint8_t* is_cpu, void* stream, std::string& err);
     /// Makes the compute stream wait until output `i` of the last begin_layer has landed. Copies for later outputs

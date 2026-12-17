@@ -1042,6 +1042,11 @@ void ForwardWorkspace::rewind(int device, size_t mark) {
     if (it != arenas_.end()) it->second->used = mark;
 }
 
+size_t ForwardWorkspace::reserved(int device) const {
+    const auto it = arenas_.find(device);
+    return it != arenas_.end() && it->second->base ? it->second->capacity : 0;
+}
+
 bool ForwardWorkspace::reserve(int device, size_t bytes, std::string& err) {
     auto& slot = arenas_[device];
     if (!slot) slot = std::make_unique<Arena>();

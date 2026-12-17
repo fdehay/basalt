@@ -71,7 +71,13 @@ public:
             }
             return true;
         };
-        if (a == "--step35-chunk") return read(o.step35_chunk, 1, kStep35MaxStep);
+        if (a == "--prefill") {
+            const char* value = args.peek();
+            if (!value || std::string_view(value) != "auto") return read(o.step35_prefill_rows, 1, kStep35MaxStep);
+            args.next("--prefill");
+            o.step35_prefill_rows = 0;
+            return true;
+        }
         if (a == "--kv") {
             o.kv = args.next("--kv");
             return true;

@@ -74,6 +74,8 @@ public:
     /// exact count per card (tests).
     void set_tier_slots(int slots) { tier_slots_ = slots; }
     bool ensure_tier(std::string& err);
+    size_t scratch_budget(int device, bool reclaim) const;
+    bool release_tier(int device, std::string& err);
     Step35ExpertTier* tier() const { return tiers_.empty() ? nullptr : tiers_.begin()->second.get(); }
     Step35ExpertTier* tier_for_device(int device) const {
         auto it = tiers_.find(device);
@@ -94,6 +96,7 @@ public:
     }
 
     int chunk_rows() const { return chunk_rows_; }
+    bool auto_prefill() const { return auto_prefill_; }
 
 protected:
     // ---- gpu-mode split: the layer bytes (weights + KV) and the cards' room; the cut comes from the shares.
@@ -103,6 +106,7 @@ protected:
 
 private:
     int chunk_rows_ = 8, pool_workers_ = 0;
+    bool auto_prefill_ = true;
     int vision_gpu_ = -1;
     std::unique_ptr<vision::Mmproj> vision_projector_;
     vision::CpuEncoder vision_encoder_;

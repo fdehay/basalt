@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 
 namespace basalt::models::step35 {
 namespace {
@@ -92,20 +93,44 @@ bool StepSession::ensure_tier(std::string& err) {
     return model_.ensure_tier(err);
 }
 
-bool StepSession::ensure_scratch(std::string& err) {
-    if (model_.chunk_rows() <= 8) return true;
-    const size_t bytes = arena_bytes_for(model_.chunk_rows(), model_.pack());
-    std::vector<int> devices;
-    for (int d : layer_devices_)
-        if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
-    for (int d : devices)
+int StepSession::prefill_cap(int rows) const {
+    int hi = std::min(rows, model_.chunk_rows());
+    if (!model_.auto_prefill()) return hi;
+    size_t budget = SIZE_MAX;
+    for (int d : std::set<int>(layer_devices_.begin(), layer_devices_.end())) {
+        if (const auto* tier = model_.tier_for_device(d); tier && tier->slots() < model_.pack().geo.n_expert)
+            hi = std::min(hi, 8);
+        budget = std::min(budget, model_.scratch_budget(d, true) + workspace_.reserved(d));
+    }
+    int lo = 0;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (arena_bytes_for(mid, model_.pack()) <= budget) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+bool StepSession::ensure_scratch(int rows, std::string& err) {
+    const size_t bytes = arena_bytes_for(rows, model_.pack());
+    for (int d : std::set<int>(layer_devices_.begin(), layer_devices_.end())) {
+        const size_t reserved = workspace_.reserved(d);
+        if (bytes <= reserved) continue;
+        if (model_.tier_for_device(d) && bytes - reserved > model_.scratch_budget(d, false)) {
+            if (bytes - reserved > model_.scratch_budget(d, true)) {
+                err = "step35 workspace: prefill chunk does not fit on device " + std::to_string(d);
+                return false;
+            }
+            if (!model_.release_tier(d, err)) return false;
+        }
         if (!workspace_.reserve(d, bytes, err)) return false;
+    }
     return true;
 }
 
 model::Result StepSession::prepare() {
     std::string err;
-    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err) || !ensure_tier(err))
+    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(8, err) || !ensure_tier(err))
         return {model::Status::Error, "step35: " + err};
     return {};
 }
@@ -120,7 +145,10 @@ model::Result StepSession::prefill_embeddings(const float* rows, int count, int6
     if (pos < 0 || count > max_context_ - pos) return {model::Status::Refused, "step35: the context is full"};
     const size_t width = (size_t) model_.pack().geo.n_embd;
     // The forward's boundary split also advances the token pointer, even when using supplied embeddings.
-    const int chunk = model_.chunk_rows();
+    auto ready = prepare();
+    if (!ready.ok()) return ready;
+    const int chunk = prefill_cap(count);
+    if (!chunk) return {model::Status::Refused, "step35: no VRAM for image prefill scratch"};
     const std::vector<int32_t> placeholders((size_t) std::min(count, chunk));
     for (int done = 0; done < count;) {
         const int n = std::min(count - done, chunk);
@@ -143,7 +171,7 @@ model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos,
     };
     {
         std::string err;
-        if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err) || !ensure_tier(err))
+        if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(n, err) || !ensure_tier(err))
             return {model::Status::Error, "step35: " + err};
         if (basalt::core::diagnostics().profile)
             basalt::log::info("basalt step35", "after ensure experts/kv/tier T=%d wall_ms=%.3f", n, elapsed_ms());
@@ -185,10 +213,14 @@ model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
         logits_rows_ = 0;
     }
     if (r.pos != pos_) return {model::Status::Error, "step35: prefill out of order"};
-    if (auto res = prefill_pipelined(r); res) return *res;
+    auto ready = prepare();
+    if (!ready.ok()) return ready;
+    const int cap = prefill_cap(r.n_tokens);
+    if (!cap) return {model::Status::Refused, "step35: no VRAM for prefill scratch"};
+    if (auto res = prefill_pipelined(r, cap); res) return *res;
     int done = 0;
     while (done < r.n_tokens) {
-        const int n = std::min(model_.chunk_rows(), r.n_tokens - done);
+        const int n = std::min(cap, r.n_tokens - done);
         {
             model::Result res = run_tokens(r.tokens + done, n, r.pos + done, done + n == r.n_tokens);
             if (!res.ok()) return res;
@@ -204,8 +236,7 @@ model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
     return {};
 }
 
-std::optional<model::Result> StepSession::prefill_pipelined(const model::PrefillRequest& r) {
-    const int cap = model_.chunk_rows();
+std::optional<model::Result> StepSession::prefill_pipelined(const model::PrefillRequest& r, int cap) {
     const int min_overlap_rows = 768;
     // Tiny caps cannot amortize the extra transfer and scheduling work of the pipeline.
     if (cap < min_overlap_rows || r.n_tokens < 2 * min_overlap_rows) return std::nullopt;
@@ -245,7 +276,7 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
         done += n;
     }
     std::string err;
-    if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(err) || !ensure_tier(err))
+    if (!ensure_scratch(chunks.front().n, err) || !ensure_tier(err))
         return model::Result{model::Status::Error, "step35: " + err};
     workspace_.transfer_to(d1, pipe_ws_b_);
     // Stage-filtered tier tables: only the stage's layers, so begin_token/begin_layer state never crosses threads.
@@ -347,8 +378,8 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
     logits_rows_ = logits_.size() / (size_t) model_.pack().geo.n_vocab;
     logits_on_device_ = false;
     pos_ = r.pos + r.n_tokens;
-    if (basalt::core::diagnostics().profile)
-        basalt::log::info("basalt step35", "prefill pipelined: %d chunks on 2 cards", nc);
+    basalt::log::info("basalt step35", "prefill pipelined: %d rows in %d chunks on 2 cards (largest %d rows)",
+                      r.n_tokens, nc, chunks.front().n);
     return model::Result{};
 }
 

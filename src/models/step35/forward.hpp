@@ -37,6 +37,7 @@ public:
     /// Allocates the card's arena up front at `bytes`, so a caller that sizes something else from free VRAM afterwards
     /// (the expert tier) leaves room for it.
     bool reserve(int device, size_t bytes, std::string& err);
+    size_t reserved(int device) const;
     /// Moves an idle card arena between stage workspaces without reallocating its device memory.
     void transfer_to(int device, ForwardWorkspace& target);
     void reset();
