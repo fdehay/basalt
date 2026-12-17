@@ -648,6 +648,7 @@ class EngineVision(Vision):
     in_engine = True
 
     def __init__(self, cfg: dict):
+        self.encode_timeout = cfg.get("encode_timeout")
         self.dir = _vision_dir(cfg.get("engine_bin"))   # the engine process writes the .part: gate on its image label
         self.engine = None                              # set by attach() once the engine exists
         self.stopped = False
@@ -725,7 +726,8 @@ class EngineVision(Vision):
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
                 if jobs:
-                    lines = self.engine.encode_images(jobs)
+                    timeout = getattr(self, "encode_timeout", None)
+                    lines = self.engine.encode_images(jobs, timeout=timeout) if timeout else self.engine.encode_images(jobs)
                     for k, (_, part), line in zip(todo, jobs, lines):
                         n = int(line.split()[1])              # an ERR line raises here, as it did before
                         out = self.dir / f"{k}.sve"
@@ -867,7 +869,7 @@ def vision_item(vision: dict | None, cfg: dict) -> str | None:
     if not vision:
         return None
     if cfg.get("arch") == "step35" and vision.get("mode") == "dynamic":
-        return "vision=cpu"
+        return "vision=step35"
     gpu = vision_card(vision.get("mode") or "cpu")
     if gpu is not None:
         return f"vision=gpu{gpu}"

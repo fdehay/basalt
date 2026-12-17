@@ -119,6 +119,7 @@ struct LoadRequest {
     bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
     int step35_chunk = -1, step35_cpu_pool = -1, step35_tier_pct = -1;
     int step35_pipeline = -1, step35_promote = -1;
+    int step35_vision_gpu = -2;  // auto; -1 selects CPU
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };

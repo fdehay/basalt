@@ -104,6 +104,7 @@ protected:
 
 private:
     int chunk_rows_ = 8, pool_workers_ = 12, tier_pct_ = 95;
+    int vision_gpu_ = -1;
     bool pipeline_ = false, promote_ = true;
     std::unique_ptr<vision::Mmproj> vision_projector_;
     vision::CpuEncoder vision_encoder_;

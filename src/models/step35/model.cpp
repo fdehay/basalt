@@ -10,6 +10,8 @@
 #include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cublas_v2.h>
 
 #include <algorithm>
 #include <chrono>
@@ -18,6 +20,59 @@
 
 namespace basalt::models::step35 {
 namespace {
+
+// Request-owned buffers. The caller keeps the selected CUDA device current until destruction.
+class VisionGemm {
+public:
+    ~VisionGemm() {
+        if (blas_) cublasDestroy(blas_);
+        for (auto& buffer : buffers_) if (buffer.ptr) cudaFree(buffer.ptr);
+    }
+
+    bool run(const float* x, const uint16_t* w, float* y, int rows, int outs, int ins) {
+        if (failed_) return false;
+        const size_t inputs = (size_t) rows * ins;
+        rounded_.resize(inputs);
+        for (size_t i = 0; i < inputs; ++i) rounded_[i] = __float2half_rn(x[i]);
+        const size_t xb = inputs * sizeof(__half), wb = (size_t) outs * ins * sizeof(uint16_t);
+        const size_t yb = (size_t) rows * outs * sizeof(float);
+        const float one = 1.f, zero = 0.f;
+        if ((!blas_ && cublasCreate(&blas_) != CUBLAS_STATUS_SUCCESS) ||
+            !buffers_[0].reserve(xb) || !buffers_[1].reserve(wb) || !buffers_[2].reserve(yb) ||
+            cudaMemcpy(buffers_[0].ptr, rounded_.data(), xb, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(buffers_[1].ptr, w, wb, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, outs, rows, ins, &one,
+                         buffers_[1].ptr, CUDA_R_16F, ins, buffers_[0].ptr, CUDA_R_16F, ins,
+                         &zero, buffers_[2].ptr, CUDA_R_32F, outs, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS ||
+            cudaMemcpy(y, buffers_[2].ptr, yb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            failed_ = true;
+            (void) cudaGetLastError();
+            basalt::log::warn("basalt step35 vision", "GPU projection failed; remaining projections use CPU");
+            return false;
+        }
+        return true;
+    }
+
+private:
+    struct Buffer {
+        void* ptr = nullptr;
+        size_t bytes = 0;
+        bool reserve(size_t need) {
+            if (need <= bytes) return true;
+            if (ptr && cudaFree(ptr) != cudaSuccess) return false;
+            ptr = nullptr;
+            bytes = 0;
+            if (cudaMalloc(&ptr, need) != cudaSuccess) return false;
+            bytes = need;
+            return true;
+        }
+    };
+    Buffer buffers_[3];
+    cublasHandle_t blas_ = nullptr;
+    std::vector<__half> rounded_;
+    bool failed_ = false;
+};
 
 constexpr int64_t kHeadDim = 128;        ///< attention.key_length == value_length
 constexpr int64_t kKvBytes = 2;          ///< fp16 K and V cache entries
@@ -58,6 +113,8 @@ bool is_dense_tensor(const std::string& name, int& layer) {
 
 model::Result StepModel::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& count,
                                     model::ImageGrid& grid) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
     if (!vision_projector_) return {model::Status::NotImplemented, "step35: started without --vision"};
     vision::Image image;
     std::string err;
@@ -68,15 +125,52 @@ model::Result StepModel::encode_image(const uint8_t* data, size_t bytes, std::ve
     if (!vision::step3vl_preprocess(image, hp.image_size, hp.longest_edge, hp.mean, hp.std, views, crops))
         return {model::Status::Error, "step35 vision: invalid image or projector settings"};
     rows.clear();
+    const double preprocess_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    std::unique_ptr<core::OnDevice> device;
+    std::unique_ptr<VisionGemm> workspace;
+    vision::CpuEncoder::Step3VLGemm offload;
+    bool released_tier = false;
+    if (vision_gpu_ >= 0) {
+        device = std::make_unique<core::OnDevice>(vision_gpu_);
+        const auto status = cudaDeviceSynchronize();
+        if (status != cudaSuccess) return {model::Status::Error, cudaGetErrorString(status)};
+        released_tier = tiers_.erase(vision_gpu_) != 0;
+        workspace = std::make_unique<VisionGemm>();
+        offload = [&](const float* x, const uint16_t* w, float* y, int n, int outs, int ins) {
+            return workspace->run(x, w, y, n, outs, ins);
+        };
+        basalt::log::info("basalt step35 vision", "transient projections on cuda%d (expert tier released: %s)",
+                          vision_gpu_, released_tier ? "yes" : "no");
+    }
     std::vector<float> encoded;
     for (size_t i = 0; i < views.size(); ++i) {
         // The text prompt places detail crops first, then the overview.
-        if (!vision_encoder_.encode_step3vl(views[(i + 1) % views.size()], encoded))
-            return {model::Status::Error, "step35 vision: image encoder failed"};
+        const size_t view = (i + 1) % views.size();
+        vision::CpuEncoder::Step3VLTimings timing;
+        if (!vision_encoder_.encode_step3vl(views[view], encoded, {}, &timing, offload)) {
+            err = "image encoder failed";
+            break;
+        }
+        basalt::log::info("basalt step35 vision",
+                          "%s %zu/%zu %dx%d: %.1f ms (patch/setup %.1f, attention %.1f, MLP %.1f, downsample %.1f, projector %.1f; "
+                          "of total: input rounding %.1f, weight widening %.1f, GEMM %.1f)",
+                          view == 0 ? "overview" : "crop", i + 1, views.size(), views[view].size.w, views[view].size.h,
+                          timing.total_ms, timing.patch_ms, timing.attention_ms, timing.mlp_ms,
+                          timing.downsample_ms, timing.projector_ms, timing.input_round_ms, timing.weight_widen_ms,
+                          timing.gemm_ms);
         rows.insert(rows.end(), encoded.begin(), encoded.end());
     }
+    workspace.reset();
+    device.reset();
+    if (released_tier) {
+        std::string restore_error;
+        if (!ensure_tier(restore_error)) return {model::Status::Error, "step35 vision: " + restore_error};
+    }
+    if (!err.empty()) return {model::Status::Error, "step35 vision: " + err};
     count = (int) (rows.size() / hp.proj);
     grid = {crops.w, crops.h};  // ENC carries the tile layout to the server for splitting into prompt records.
+    basalt::log::info("basalt step35 vision", "%d rows in %.1f ms including %.1f ms of preprocessing", count,
+                      std::chrono::duration<double, std::milli>(Clock::now() - start).count(), preprocess_ms);
     return {};
 }
 
@@ -198,7 +292,12 @@ model::Result StepModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     std::string err;
     if (!open(req.paths.front(), err)) return {model::Status::Error, "step35: " + err};
     vision_projector_.reset();
+    vision_gpu_ = req.step35_vision_gpu;
+    if (vision_gpu_ >= 0 && (!req.vision || vision_gpu_ >= (int) req.gpus.cards.size()))
+        return {model::Status::Refused, "step35: --step35-vision-gpu needs vision and an active CUDA device index"};
     if (req.vision) {
+        if (vision_gpu_ == -2)
+            vision_gpu_ = req.gpus.cards.size() == 2 ? 1 : 0;
         if (pack_.vision_range.empty()) return {model::Status::Refused, "step35: this pack has no vision projector"};
         auto projector = std::make_unique<vision::Mmproj>();
         if (!projector->open(pack_.vision_range, err, "step3vl") ||

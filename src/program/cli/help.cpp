@@ -62,6 +62,7 @@ void usage() {
                  "  --step35-chunk N     Step35 prefill rows per step (1..6144)\n"
                  "  --step35-cpu-pool N  Step35 CPU expert workers (0 disables)\n"
                  "  --step35-tier-pct N  Step35 expert tier share of free VRAM (10..98)\n"
+                 "  --step35-vision-gpu N  Step35 transient vision on active device 0 or 1; -1 uses CPU (auto: last card)\n"
                  "  --step35-pipeline 0|1  Step35 two-GPU pipelined prefill\n"
                  "  --step35-promote 0|1   Step35 selective promotion of CPU expert misses\n"
                  "  --mtp-window N       the drafter attends to the last N cells (default 32768; 0 = every cell)\n"

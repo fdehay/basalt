@@ -117,6 +117,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}
+        if cfg.get("arch") == "step35":
+            cfg["vision"]["encode_timeout"] = 1800.0
         return cfg
     v = vision_config(mf, engine_bin, sidecar=vision != "dynamic") if vision else None
     if v:

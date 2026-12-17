@@ -115,17 +115,11 @@ class Step35Template:
 
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs) -> str:
         enable_thinking = kwargs.pop("enable_thinking", True)
-        drop_thinking = kwargs.pop("drop_thinking", True)
+        drop_thinking = kwargs.pop("drop_thinking", None)
         effort_defined = "reasoning_effort" in kwargs
         effort = kwargs.get("reasoning_effort")
         bos = kwargs.get("bos_token", "")
         msgs = [dict(m) for m in messages]
-        if drop_thinking:
-            for m in msgs:
-                if m.get("role") == "assistant":
-                    m.pop("reasoning_content", None)
-                    if isinstance(m.get("content"), str):
-                        m["content"] = _THINK_BLOCK.sub("", m["content"])
 
         out = [bos]
         first = msgs[0] if msgs else {}
@@ -166,14 +160,20 @@ class Step35Template:
                 role_name = "observation" if role == "system" and m.get("name") == "observation" else role
                 out.append("<|im_start|>" + role_name + "\n" + content + "<|im_end|>\n")
             elif role == "assistant":
-                reasoning = m.get("reasoning_content")
+                # The default only replays reasoning for tool calls in the current turn.
+                replay_tool_call = drop_thinking is None and i > last_query and m.get("tool_calls")
+                if drop_thinking or (drop_thinking is None and not replay_tool_call):
+                    content = _THINK_BLOCK.sub("", content)
+                    reasoning = ""
+                else:
+                    reasoning = m.get("reasoning_content")
                 if not isinstance(reasoning, str):
                     if "</think>" in content:
                         reasoning = content.split("</think>")[0].rstrip("\n").split("<think>")[-1].lstrip("\n")
                         content = content.split("</think>")[-1].lstrip("\n")
                     else:
                         reasoning = ""
-                if i > last_query and not drop_thinking:
+                if i > last_query and (drop_thinking is False or (replay_tool_call and reasoning)):
                     out.append("<|im_start|>assistant\n<think>\n" + reasoning + "\n</think>\n" + content)
                 else:
                     out.append("<|im_start|>assistant\n" + content)
@@ -374,6 +374,7 @@ class Step35Parser:
 
 
 class Step35(Dialect):
+    in_engine_vision = True
     name = "step35"
     stop_texts = ("<|im_end|>",)
     reasoning_close = "</think>"

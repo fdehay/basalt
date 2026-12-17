@@ -2,6 +2,7 @@
 #include "basalt/vision/encoder_cpu.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -250,24 +251,38 @@ bool CpuEncoder::init_step3vl(const Mmproj& mp, std::string& err) {
 
 namespace {
 
-// Widen one panel at a time; the projector mapping remains the only full copy of the weights.
-void step3vl_gemm(const float* x, const uint16_t* w, float* y, int rows, int outs, int ins, int threads) {
-    constexpr int width = 256;
-    std::vector<float> input((size_t) rows * ins), weights((size_t) width * ins), output((size_t) rows * width);
+// Widen one matrix at a time, keeping the full projector in its mapped F16 representation.
+void step3vl_gemm(const float* x, const uint16_t* w, float* y, int rows, int outs, int ins, int threads,
+                  CpuEncoder::Step3VLTimings* timings, const CpuEncoder::Step3VLGemm& offload) {
+    using Clock = std::chrono::steady_clock;
+    auto stage = timings ? Clock::now() : Clock::time_point{};
+    const auto mark = [&](double CpuEncoder::Step3VLTimings::* field) {
+        if (!timings) return;
+        const auto now = Clock::now();
+        timings->*field += std::chrono::duration<double, std::milli>(now - stage).count();
+        stage = now;
+    };
+    if (offload && offload(x, w, y, rows, outs, ins)) {
+        mark(&CpuEncoder::Step3VLTimings::gemm_ms);
+        return;
+    }
+    auto input = std::make_unique_for_overwrite<float[]>((size_t) rows * ins);
     parallel_for(threads, rows, [&](int first, int end) {
         for (size_t i = (size_t) first * ins; i < (size_t) end * ins; ++i) input[i] = f16_round(x[i]);
     });
-    for (int start = 0; start < outs; start += width) {
-        const int n = std::min(width, outs - start);
-        for (size_t i = 0; i < (size_t) n * ins; ++i) weights[i] = fp16_to_fp32(w[(size_t) start * ins + i]);
-        gemm_f32w(input.data(), weights.data(), output.data(), rows, n, ins, threads);
-        for (int row = 0; row < rows; ++row)
-            std::copy_n(output.data() + (size_t) row * n, n, y + (size_t) row * outs + start);
-    }
+    mark(&CpuEncoder::Step3VLTimings::input_round_ms);
+    auto weights = std::make_unique_for_overwrite<float[]>((size_t) outs * ins);
+    parallel_for(threads, outs, [&](int first, int end) {
+        for (size_t i = (size_t) first * ins; i < (size_t) end * ins; ++i) weights[i] = fp16_to_fp32(w[i]);
+    });
+    mark(&CpuEncoder::Step3VLTimings::weight_widen_ms);
+    gemm_f32w(input.get(), weights.get(), y, rows, outs, ins, threads);
+    mark(&CpuEncoder::Step3VLTimings::gemm_ms);
 }
 
 std::vector<float> step3vl_downsample(const std::vector<float>& x, int edge, int channels,
-                                      const uint16_t* weights, const float* bias, int threads) {
+                                      const uint16_t* weights, const float* bias, int threads,
+                                      CpuEncoder::Step3VLTimings* timings, const CpuEncoder::Step3VLGemm& offload) {
     const int side = (edge + 1) / 2, rows = side * side;
     const int inputs = channels * 9, outputs = channels * 2;
     std::vector<float> columns((size_t) rows * inputs), result((size_t) rows * outputs);
@@ -281,7 +296,7 @@ std::vector<float> step3vl_downsample(const std::vector<float>& x, int edge, int
                         columns[(size_t) row * inputs + c * 9 + dy * 3 + dx] = x[((size_t) sy * edge + sx) * channels + c];
                 }
     });
-    step3vl_gemm(columns.data(), weights, result.data(), rows, outputs, inputs, threads);
+    step3vl_gemm(columns.data(), weights, result.data(), rows, outputs, inputs, threads, timings, offload);
     if (bias)
         for (size_t i = 0; i < result.size(); ++i) result[i] += bias[i % outputs];
     return result;
@@ -289,11 +304,23 @@ std::vector<float> step3vl_downsample(const std::vector<float>& x, int edge, int
 
 }  // namespace
 
-bool CpuEncoder::encode_step3vl(const Step3VLImage& view, std::vector<float>& out, const TapFn& tap) {
+bool CpuEncoder::encode_step3vl(const Step3VLImage& view, std::vector<float>& out, const TapFn& tap,
+                               Step3VLTimings* timings, const Step3VLGemm& offload) {
     if (!mp_ || mp_->projector() != "step3vl") return false;
     const auto& hp = mp_->hp();
     if (view.size.w != view.size.h || (view.size.w != hp.image_size && view.size.w != 504) ||
         view.rgb.size() != 3 * (size_t) view.size.w * view.size.h) return false;
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    auto stage = start;
+    Step3VLTimings elapsed;
+    auto* gemm_timings = timings ? &elapsed : nullptr;
+    const auto mark = [&](double& ms) {
+        if (!timings) return;
+        const auto now = Clock::now();
+        ms += std::chrono::duration<double, std::milli>(now - stage).count();
+        stage = now;
+    };
     const int base_edge = hp.image_size / hp.patch, edge = view.size.w / hp.patch, n = edge * edge;
     const int P = hp.patch, T = threads_;
     const int E = hp.embd, H = hp.heads, D = E / H, F = hp.ffn, input = 3 * P * P;
@@ -307,7 +334,7 @@ bool CpuEncoder::encode_step3vl(const Step3VLImage& view, std::vector<float>& ou
                         patches[(size_t) t * input + (c * P + y) * P + col] = view.rgb[3 * ((size_t) py * view.size.w + px) + c];
                     }
     });
-    step3vl_gemm(patches.data(), step_patch_, x.data(), n, E, input, T);
+    step3vl_gemm(patches.data(), step_patch_, x.data(), n, E, input, T, gemm_timings, offload);
     if (edge == base_edge) {
         for (size_t i = 0; i < x.size(); ++i) x[i] += pos_[i];
     } else {
@@ -349,10 +376,11 @@ bool CpuEncoder::encode_step3vl(const Step3VLImage& view, std::vector<float>& ou
             rs[(size_t) p * pairs + j] = sinf(angle);
         }
     std::vector<float> qkv(3 * x.size()), att(x.size()), keys(x.size()), values(x.size()), ffn((size_t) n * F);
+    mark(elapsed.patch_ms);
     for (int l = 0; l < hp.layers; ++l) {
         const Layer& layer = layers_[l];
         layer_norm(x.data(), layer.ln1w, layer.ln1b, h.data(), n, E, hp.eps, T);
-        step3vl_gemm(h.data(), layer.wqkv, qkv.data(), n, 3 * E, E, T);
+        step3vl_gemm(h.data(), layer.wqkv, qkv.data(), n, 3 * E, E, T, gemm_timings, offload);
         parallel_for(T, n, [&](int begin, int end) {
             for (int t = begin; t < end; ++t) {
                 float* row = qkv.data() + (size_t) t * 3 * E;
@@ -371,27 +399,35 @@ bool CpuEncoder::encode_step3vl(const Step3VLImage& view, std::vector<float>& ou
             }
         });
         attend_all(qkv.data(), n, E, H, 1.f / sqrtf((float) D), keys, values, att.data(), T);
-        step3vl_gemm(att.data(), layer.wo, tmp.data(), n, E, E, T);
+        step3vl_gemm(att.data(), layer.wo, tmp.data(), n, E, E, T, gemm_timings, offload);
         for (size_t i = 0; i < x.size(); ++i) x[i] += (tmp[i] + layer.bo[i % E]) * layer.ls1[i % E];
         if (tap) tap("ffn_inp." + std::to_string(l), x.data(), x.size());
+        mark(elapsed.attention_ms);
         layer_norm(x.data(), layer.ln2w, layer.ln2b, h.data(), n, E, hp.eps, T);
-        step3vl_gemm(h.data(), layer.wup, ffn.data(), n, F, E, T);
+        step3vl_gemm(h.data(), layer.wup, ffn.data(), n, F, E, T, gemm_timings, offload);
         parallel_for(T, n, [&](int begin, int end) {
             for (size_t i = (size_t) begin * F; i < (size_t) end * F; ++i) {
                 const float a = f16_round(ffn[i] + layer.bup[i % F]);
                 ffn[i] = f16_round(a * (1.f / (1.f + expf(-1.702f * a))));
             }
         });
-        step3vl_gemm(ffn.data(), layer.wdown, tmp.data(), n, E, F, T);
+        step3vl_gemm(ffn.data(), layer.wdown, tmp.data(), n, E, F, T, gemm_timings, offload);
         for (size_t i = 0; i < x.size(); ++i) x[i] += (tmp[i] + layer.bdown[i % E]) * layer.ls2[i % E];
         if (tap) tap("layer_out." + std::to_string(l), x.data(), x.size());
+        mark(elapsed.mlp_ms);
     }
-    auto down = step3vl_downsample(x, edge, E, wm0_, bm0_, T);
-    down = step3vl_downsample(down, (edge + 1) / 2, 2 * E, wm2_, bm2_, T);
+    auto down = step3vl_downsample(x, edge, E, wm0_, bm0_, T, gemm_timings, offload);
+    down = step3vl_downsample(down, (edge + 1) / 2, 2 * E, wm2_, bm2_, T, gemm_timings, offload);
+    mark(elapsed.downsample_ms);
     const int rows = (int) (down.size() / (4 * E));
     out.resize((size_t) rows * hp.proj);
-    step3vl_gemm(down.data(), step_project_, out.data(), rows, hp.proj, 4 * E, T);
+    step3vl_gemm(down.data(), step_project_, out.data(), rows, hp.proj, 4 * E, T, gemm_timings, offload);
     if (tap) tap("out", out.data(), out.size());
+    mark(elapsed.projector_ms);
+    if (timings) {
+        elapsed.total_ms = std::chrono::duration<double, std::milli>(stage - start).count();
+        *timings = elapsed;
+    }
     return true;
 }
 

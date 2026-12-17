@@ -33,7 +33,13 @@ public:
     bool encode_padded(const Image& img, std::vector<float>& out, const TapFn& tap = {});
 
     /// One Step3VL overview or detail crop, in raster token order.
-    bool encode_step3vl(const Step3VLImage& view, std::vector<float>& out, const TapFn& tap = {});
+    struct Step3VLTimings {
+        double patch_ms = 0, attention_ms = 0, mlp_ms = 0, downsample_ms = 0, projector_ms = 0, total_ms = 0;
+        double input_round_ms = 0, weight_widen_ms = 0, gemm_ms = 0;
+    };
+    using Step3VLGemm = std::function<bool(const float*, const uint16_t*, float*, int, int, int)>;
+    bool encode_step3vl(const Step3VLImage& view, std::vector<float>& out, const TapFn& tap = {},
+                        Step3VLTimings* timings = nullptr, const Step3VLGemm& offload = {});
 
 private:
     struct Layer {
