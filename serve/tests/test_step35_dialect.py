@@ -103,6 +103,16 @@ class Template(unittest.TestCase):
         self.assertIn("<|im_start|>assistant\nChecking.", dropped)
         self.assertNotIn("<|im_start|>assistant\n<think>", dropped.rsplit("<|im_start|>assistant\n", 1)[0])
 
+    def test_preservation_replays_completed_turn_by_default(self):
+        first = [{"role": "user", "content": "Hi"}]
+        followup = first + [{"role": "assistant", "content": "\nHello!", "reasoning_content": "Greet briefly.\n"},
+                            {"role": "user", "content": "Can you code in Rust?"}]
+        prefix = render(first) + "Greet briefly.\n\n</think>\n\nHello!<|im_end|>\n"
+        dialect = Step35()
+        self.assertTrue(render(followup, **dialect.template_kwargs({"preserve_reasoning": True})).startswith(prefix))
+        self.assertTrue(render(followup).startswith(prefix))
+        self.assertNotIn("Greet briefly.", render(followup, **dialect.template_kwargs({"preserve_reasoning": False})))
+
     def test_thinking_off_writes_a_plain_assistant_turn(self):
         self.assertTrue(render(MESSAGES, enable_thinking=False).endswith("<|im_start|>assistant\n"))
         self.assertNotIn("<think>", render(MESSAGES, enable_thinking=False))

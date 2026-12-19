@@ -116,6 +116,11 @@ class Step35Template:
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs) -> str:
         enable_thinking = kwargs.pop("enable_thinking", True)
         drop_thinking = kwargs.pop("drop_thinking", None)
+        preserve_reasoning = kwargs.pop("preserve_reasoning", None)
+        if preserve_reasoning is not None:
+            drop_thinking = not preserve_reasoning
+        elif drop_thinking is None:
+            preserve_reasoning = True
         effort_defined = "reasoning_effort" in kwargs
         effort = kwargs.get("reasoning_effort")
         bos = kwargs.get("bos_token", "")
@@ -160,9 +165,7 @@ class Step35Template:
                 role_name = "observation" if role == "system" and m.get("name") == "observation" else role
                 out.append("<|im_start|>" + role_name + "\n" + content + "<|im_end|>\n")
             elif role == "assistant":
-                # The default only replays reasoning for tool calls in the current turn.
-                replay_tool_call = drop_thinking is None and i > last_query and m.get("tool_calls")
-                if drop_thinking or (drop_thinking is None and not replay_tool_call):
+                if drop_thinking:
                     content = _THINK_BLOCK.sub("", content)
                     reasoning = ""
                 else:
@@ -173,7 +176,9 @@ class Step35Template:
                         content = content.split("</think>")[-1].lstrip("\n")
                     else:
                         reasoning = ""
-                if i > last_query and (drop_thinking is False or (replay_tool_call and reasoning)):
+                if (preserve_reasoning and reasoning) or (
+                    i > last_query and drop_thinking is False
+                ):
                     out.append("<|im_start|>assistant\n<think>\n" + reasoning + "\n</think>\n" + content)
                 else:
                     out.append("<|im_start|>assistant\n" + content)
@@ -437,10 +442,7 @@ class Step35(Dialect):
         return str(level)
 
     def template_kwargs(self, kwargs):
-        out = dict(kwargs)
-        if "preserve_reasoning" in out:
-            out["drop_thinking"] = not out.pop("preserve_reasoning")
-        return out
+        return kwargs  # Step35Template reads preserve_reasoning directly.
 
     def template(self, source):
         return Step35Template(source)

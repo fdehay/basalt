@@ -50,8 +50,9 @@ expert is computed by the same GPU kernels, so residency changes speed, not nume
 
 ChatML (`<|im_start|>` / `<|im_end|>`), with the pack's own template rendered explicitly by
 `serve/models/step35.py`: a `Reasoning: <level>` system line, JSONSchema tools in a `<tools>` block, assistant tool
-calls, tool-response grouping, and the generation prompt. `drop_thinking` and `enable_thinking` control the think
-block. Calls use
+calls, tool-response grouping, and the generation prompt. `preserve_reasoning` defaults to `true` and replays
+earlier assistant reasoning (including `reasoning_content`); set it to `false` or use `drop_thinking=true` to
+omit prior think blocks. `enable_thinking` controls thinking for the new response. Calls use
 
 ```
 <tool_call>
