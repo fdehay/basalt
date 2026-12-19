@@ -76,6 +76,8 @@ public:
     bool ensure_tier(std::string& err);
     size_t scratch_budget(int device, bool reclaim) const;
     bool release_tier(int device, std::string& err);
+    /// VRAM that elastic KV growth must leave free: the configured reserve plus the minimum expert-tier arena.
+    uint64_t kv_keep_free(int device) const;
     Step35ExpertTier* tier() const { return tiers_.empty() ? nullptr : tiers_.begin()->second.get(); }
     Step35ExpertTier* tier_for_device(int device) const {
         auto it = tiers_.find(device);

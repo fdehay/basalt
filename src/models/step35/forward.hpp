@@ -1,6 +1,7 @@
 // src/models/step35/forward.hpp - the Step-3.7-Flash forward, built up a few layers at a time.
 #pragma once
 
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "models/step35/model.hpp"
 
@@ -25,6 +26,11 @@ inline constexpr int kStep35DenseFf = 11264;
 
 /// native_mmvq's activation columns per call. A wider row batch is run in slices of this many columns.
 inline constexpr int kStep35MmvqCols = 8;
+
+// Full-attention KV starts with a small physical backing and grows in larger steps. The address range always
+// covers max_context; these values only control how much VRAM is mapped at once.
+inline constexpr int64_t kStep35KvBasePositions = 4096;
+inline constexpr int64_t kStep35KvGrowPositions = 32768;
 
 /// Persistent device scratch for the forward. One fixed arena per card; consecutive steps never free or reallocate it.
 class ForwardWorkspace {
@@ -77,21 +83,28 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
                   basalt::kernels::cpu::ExpertPool* cpu_pool = nullptr, int layer_lo = 0, int layer_hi = -1,
                   const std::vector<float>* in_hidden = nullptr, std::vector<float>* out_hidden = nullptr);
 
-/// The session's KV caches: full-attention layers hold `max_context` cells; sliding-window layers a `cap`-cell ring
-/// (window + the largest step, so a chunk's future tokens never overwrite the past its earlier rows still read).
-/// K and V are fp16 [cells][n_head_kv][128] per layer.
+/// The session's KV caches: full-attention layers reserve `max_context` cells and back them as the conversation
+/// grows; sliding-window layers a `cap`-cell ring (window + the largest step, so a chunk's future tokens never
+/// overwrite the past its earlier rows still read). K and V are fp16 [cells][n_head_kv][128] per layer.
 struct KvCache {
     int max_context = 0;
     int window = 0;                 ///< the attention bound
     int cap = 0;                    ///< the SWA ring's cells (>= window + 8)
     std::vector<int> device;        ///< [layer] the card holding the cache
     std::vector<void*> k, v;
+    std::vector<std::unique_ptr<core::ElasticArray>> elastic_k, elastic_v;  ///< full layers on the VMM path; null for SWA/no-VMM
+    int64_t backed_positions = 0;   ///< positions backed in every full layer
+    int64_t base_positions = 0;     ///< initial physical backing
+    bool elastic = false;           ///< false for the whole-allocation fallback
 };
 
 /// Allocates the caches on the current device. False with `err` on failure (nothing left allocated).
 /// `max_step` is the largest row batch a forward will take: the SWA ring holds window + max_step cells.
+/// `base_positions` and `keep_free` control the initial physical backing; keep_free is keyed by CUDA device.
 bool kv_alloc(const Pack& p, int max_context, KvCache& kv, std::string& err,
-              const std::vector<int>* layer_devices = nullptr, int max_step = 8);
+              const std::vector<int>* layer_devices = nullptr, int max_step = 8,
+              int64_t base_positions = kStep35KvBasePositions,
+              const std::map<int, uint64_t>* keep_free = nullptr);
 void kv_free(KvCache& kv);
 
 /// Optional single-row decode sink. The logits and pick buffers belong to the session on the head GPU.

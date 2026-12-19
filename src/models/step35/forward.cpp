@@ -3,6 +3,7 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -1130,31 +1131,76 @@ bool forward_full(const Pack& p, const std::map<std::string, DevTensor>& dense, 
 }
 
 bool kv_alloc(const Pack& p, int max_context, KvCache& kv, std::string& err,
-              const std::vector<int>* layer_devices, int max_step) {
+              const std::vector<int>* layer_devices, int max_step, int64_t base_positions,
+              const std::map<int, uint64_t>* keep_free) {
     kv_free(kv);
-    if (max_context < 1 || p.geo.window < 1 || max_step < 1 || max_step > kStep35MaxStep) {
-        err = "step35 kv: bad context, window or step";
+    if (max_context < 1 || p.geo.window < 1 || max_step < 1 || max_step > kStep35MaxStep || base_positions < 1) {
+        err = "step35 kv: bad context, window, step or base";
         return false;
     }
     kv.max_context = max_context;
     kv.window = p.geo.window;
     kv.cap = p.geo.window + max_step;   // the ring must hold a whole step's rows without overwriting what they read
+    kv.base_positions = std::min<int64_t>(max_context, base_positions);
     const int n = p.geo.n_layers;
     kv.device.assign((size_t) n, 0);
     kv.k.assign((size_t) n, nullptr);
     kv.v.assign((size_t) n, nullptr);
+    kv.elastic_k.resize((size_t) n);
+    kv.elastic_v.resize((size_t) n);
+    kv.elastic = core::vmm::supported();
+    const auto keep = [&](int dev) -> uint64_t {
+        if (!keep_free) return 0;
+        const auto it = keep_free->find(dev);
+        return it == keep_free->end() ? 0 : it->second;
+    };
     for (int l = 0; l < n; ++l) {
         const int dev = layer_devices && l < (int) layer_devices->size() ? (*layer_devices)[(size_t) l] : 0;
         core::OnDevice here(dev);
         kv.device[(size_t) l] = dev;
-        const int64_t cells = p.geo.is_swa[(size_t) l] ? kv.cap : max_context;
-        const size_t bytes = (size_t) cells * p.geo.n_head_kv[(size_t) l] * HD * sizeof(uint16_t);
-        if (cudaMalloc(&kv.k[(size_t) l], bytes) != cudaSuccess || cudaMalloc(&kv.v[(size_t) l], bytes) != cudaSuccess) {
-            err = "step35 kv: out of device memory";
-            kv_free(kv);
-            return false;
+        const bool swa = p.geo.is_swa[(size_t) l];
+        const int64_t cells = swa ? kv.cap : max_context;
+        const size_t row = (size_t) p.geo.n_head_kv[(size_t) l] * HD * sizeof(uint16_t);
+        const size_t bytes = (size_t) cells * row;
+        if (!swa && core::vmm::supported()) {
+            auto k = std::make_unique<core::ElasticArray>();
+            auto v = std::make_unique<core::ElasticArray>();
+            if (!k->open(bytes, err, 1) || !v->open(bytes, err, 1)) {
+                kv_free(kv);
+                return false;
+            }
+            // ElasticArray falls back to a plain allocation if address reservation fails. Keep the owner either
+            // way; if any layer is plain, all full layers are backed whole below.
+            if (k->backed() != 0 || v->backed() != 0) kv.elastic = false;
+            kv.k[(size_t) l] = k->data();
+            kv.v[(size_t) l] = v->data();
+            kv.elastic_k[(size_t) l] = std::move(k);
+            kv.elastic_v[(size_t) l] = std::move(v);
+        } else {
+            if (cudaMalloc(&kv.k[(size_t) l], bytes) != cudaSuccess || cudaMalloc(&kv.v[(size_t) l], bytes) != cudaSuccess) {
+                err = "step35 kv: out of device memory";
+                kv_free(kv);
+                return false;
+            }
+            if (!swa) kv.elastic = false;
         }
     }
+    // Back the initial prefix, or the whole cache when any layer had to use the plain fallback.
+    const int64_t positions = kv.elastic ? kv.base_positions : max_context;
+    for (int l = 0; l < n; ++l) {
+        if (p.geo.is_swa[(size_t) l]) continue;
+        const size_t row = (size_t) p.geo.n_head_kv[(size_t) l] * HD * sizeof(uint16_t);
+        const uint64_t want = (uint64_t) positions * row;
+        const uint64_t keep_bytes = keep(kv.device[(size_t) l]);
+        if (kv.elastic_k[(size_t) l]) {
+            if (!kv.elastic_k[(size_t) l]->ensure(want, keep_bytes, err) ||
+                !kv.elastic_v[(size_t) l]->ensure(want, keep_bytes, err)) {
+                kv_free(kv);
+                return false;
+            }
+        }
+    }
+    kv.backed_positions = positions;
     return true;
 }
 
@@ -1162,13 +1208,27 @@ void kv_free(KvCache& kv) {
     for (size_t l = 0; l < kv.k.size(); ++l) {
         const int dev = l < kv.device.size() ? kv.device[l] : 0;
         core::OnDevice here(dev);
-        if (kv.k[l]) cudaFree(kv.k[l]);
-        if (kv.v[l]) cudaFree(kv.v[l]);
+        if (l < kv.elastic_k.size() && kv.elastic_k[l]) {
+            kv.k[l] = nullptr;
+            kv.elastic_k[l].reset();
+        } else if (kv.k[l]) {
+            cudaFree(kv.k[l]);
+        }
+        if (l < kv.elastic_v.size() && kv.elastic_v[l]) {
+            kv.v[l] = nullptr;
+            kv.elastic_v[l].reset();
+        } else if (kv.v[l]) {
+            cudaFree(kv.v[l]);
+        }
     }
     kv.k.clear();
     kv.v.clear();
+    kv.elastic_k.clear();
+    kv.elastic_v.clear();
     kv.device.clear();
     kv.max_context = kv.window = kv.cap = 0;
+    kv.backed_positions = kv.base_positions = 0;
+    kv.elastic = false;
 }
 
 bool forward_step(const Pack& p, const std::map<std::string, DevTensor>& dense, KvCache& kv,

@@ -40,11 +40,22 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result kv_back(int64_t positions) override;
+    void kv_trim(int64_t positions) override;
+    int64_t trim_kv(int64_t keep) override;
+    bool kv_above_base() const override;
+    int64_t kv_ceiling() override;
+    uint64_t kv_room_wanted(int64_t positions) override;
+    void kv_room_take() override;
     int64_t kv_bytes() const override { return kv_bytes_; }
     std::string info_words() const override { return "kv=fp16"; }
 
 private:
     bool ensure_kv(std::string& err);
+    bool ensure_kv_positions(int64_t positions, std::string& err);
+    void recount_kv_bytes();
+    bool trim_kv_to(int64_t positions);
+    bool kv_card_room(int device, uint64_t& spare, uint64_t& backed, uint64_t& per_position) const;
     bool ensure_experts(std::string& err);
     /// Cell count one layer stores for positions < positions: full layers hold max_context cells in the alloc, SWA
     /// layers a cap-cell ring (only already-alive cells are worth saving).
@@ -79,6 +90,8 @@ private:
     ForwardWorkspace workspace_;
     ForwardWorkspace pipe_ws_b_;  ///< stage-B workspace: owns card d1's arena while the pipeline is armed
     int64_t kv_bytes_ = 0;
+    bool kv_grow_failed_ = false;
+    bool kv_tier_released_ = false;
     int64_t pos_ = 0;
     std::vector<float> logits_;      ///< the last step's rows, [logits_rows_][n_vocab]
     int logits_rows_ = 0;

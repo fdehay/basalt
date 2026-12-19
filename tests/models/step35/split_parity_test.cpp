@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
         req.paths = {pack};
         req.max_context = 16;
         req.sessions = 1;
+        req.pool_workers = -1;  // disable the CPU pool for bitwise GPU-path parity checks
         core::LoadPlan reads;
         std::vector<std::unique_ptr<model::ModelSession>> sessions;
         auto pr = model.plan(req, reads, sessions);
@@ -85,6 +86,7 @@ int main(int argc, char** argv) {
     req.paths = {pack};
     req.max_context = 16;
     req.sessions = 1;
+    req.pool_workers = -1;  // disable the CPU pool for bitwise GPU-path parity checks
     req.gpus.mode = program::GpuMode::Split;
     req.gpus.cards.resize(2);
     req.gpus.cards[0].device = 0;

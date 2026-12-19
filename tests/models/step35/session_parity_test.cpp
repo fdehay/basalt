@@ -93,6 +93,7 @@ int main(int argc, char** argv) {
     req.paths = {pack};
     req.max_context = 512;
     req.sessions = 1;
+    req.pool_workers = -1;  // disable the CPU pool for bitwise GPU-path parity checks
     basalt::core::LoadPlan reads;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions;
     auto pr = model.plan(req, reads, sessions);
@@ -222,8 +223,14 @@ int main(int argc, char** argv) {
     }
     int32_t ring_tok = 11111;
     std::vector<float> dec8((size_t) vocab), dec7((size_t) vocab);
-    // The single request skips its intermediate heads; the 7-row requests retain each final head.
-    if (!ring8.copy_logits(7, dec8.data()).ok() || !ring7.copy_logits(1, dec7.data()).ok()) {
+    // The retained row count depends on the prefill chunking (the single request's last sub-chunk crosses the
+    // window and keeps every row), so copy each session's last retained row: both are the final prefill row.
+    const auto copy_last = [](basalt::models::step35::StepSession& s, float* out) {
+        for (int r = 4096; r >= 0; --r)
+            if (s.copy_logits(r, out).ok()) return true;
+        return false;
+    };
+    if (!copy_last(ring8, dec8.data()) || !copy_last(ring7, dec7.data())) {
         std::printf("ring prefill last row unavailable\n");
         return 1;
     }

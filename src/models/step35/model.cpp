@@ -6,6 +6,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/options.hpp"
@@ -271,6 +272,13 @@ bool StepModel::release_tier(int device, std::string& err) {
     return true;
 }
 
+uint64_t StepModel::kv_keep_free(int device) const {
+    uint64_t max_blob = 0;
+    for (const auto& layer : pack_.experts) max_blob = std::max<uint64_t>(max_blob, layer.blob_bytes);
+    const int reserve_mib = device == 0 ? split_reserve_mib_ : secondary_reserve_mib_;
+    return ((uint64_t) std::max(reserve_mib, 0) << 20) + 64 * max_blob;
+}
+
 bool StepModel::ensure_tier(std::string& err) {
     if (!ensure_experts(err)) return false;
     if (!cpu_pool_) {
@@ -342,7 +350,9 @@ model::Result StepModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
 
     auto_prefill_ = req.step35_prefill_rows == 0;
     chunk_rows_ = auto_prefill_ ? kStep35MaxStep : std::clamp(req.step35_prefill_rows, 1, kStep35MaxStep);
-    pool_workers_ = basalt::kernels::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, req.pool_affinity);
+    pool_workers_ = req.pool_workers < 0
+                        ? 0
+                        : basalt::kernels::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, req.pool_affinity);
     if (req.expert_cache > 0) tier_slots_ = req.expert_cache;
     basalt::log::info("basalt step35", "chunk=%d cpu_pool=%d", chunk_rows_, pool_workers_);
 
@@ -423,8 +433,15 @@ model::SplitSpec StepModel::split_spec(const model::GpuCards& c) const {
             s.fixed[0] += t.bytes;   // the embedding, the output head and its norm live on the main card
         }
     }
+    bool elastic = true;
+    for (const auto& card : c.cards) {
+        core::OnDevice here(card.device);
+        elastic = elastic && core::vmm::supported();
+    }
     for (int l = 0; l < n; ++l) {
-        const int64_t cells = pack_.geo.is_swa[(size_t) l] ? pack_.geo.window + 8 : ctx;
+        const int64_t cells = pack_.geo.is_swa[(size_t) l]
+                                  ? pack_.geo.window + 8
+                                  : elastic ? std::min<int64_t>(ctx, kStep35KvBasePositions) : ctx;
         s.layer[(size_t) l] += (uint64_t) (2 * cells * pack_.geo.n_head_kv[(size_t) l] * 128 * sizeof(uint16_t));
     }
     for (size_t i = 0; i < c.cards.size(); ++i) {

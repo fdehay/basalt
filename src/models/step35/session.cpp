@@ -72,17 +72,224 @@ bool StepSession::ensure_kv(std::string& err) {
         if (layer_devices_.size() != (size_t) model_.pack().geo.n_layers)
             layer_devices_.assign((size_t) model_.pack().geo.n_layers, 0);
     }
+    std::map<int, uint64_t> keep;
+    for (int d : layer_devices_) keep[d] = model_.kv_keep_free(d);
     // Attention runs in row groups of at most kStep35MmvqCols, so the SWA ring only has to hold one group.
-    if (!kv_alloc(model_.pack(), max_context_, kv_, err, &layer_devices_, std::min(model_.chunk_rows(), kStep35MmvqCols)))
-        return false;
+    if (!kv_alloc(model_.pack(), max_context_, kv_, err, &layer_devices_, std::min(model_.chunk_rows(), kStep35MmvqCols),
+                  kStep35KvBasePositions, &keep)) {
+        // A shared expert tier may have been sized to leave only the configured reserve, which is smaller than
+        // kv_keep_free()'s reserve plus the minimum tier arena. Reclaim that arena and retry the initial allocation;
+        // the normal prepare/run path will rebuild the tier with the memory left after this KV cache is in place.
+        bool released = false;
+        for (int d : std::set<int>(layer_devices_.begin(), layer_devices_.end())) {
+            if (!model_.tier_for_device(d)) continue;
+            if (!model_.release_tier(d, err)) return false;
+            kv_tier_released_ = true;
+            released = true;
+        }
+        if (!released) return false;
+        if (!kv_alloc(model_.pack(), max_context_, kv_, err, &layer_devices_,
+                      std::min(model_.chunk_rows(), kStep35MmvqCols), kStep35KvBasePositions, &keep))
+            return false;
+    }
+    recount_kv_bytes();
+    return true;
+}
+
+void StepSession::recount_kv_bytes() {
     const Pack& p = model_.pack();
     int64_t bytes = 0;
     for (int l = 0; l < p.geo.n_layers; ++l) {
-        const int64_t cells = p.geo.is_swa[(size_t) l] ? kv_.cap : kv_.max_context;
-        bytes += 2 * cells * p.geo.n_head_kv[(size_t) l] * 128 * (int64_t) sizeof(uint16_t);
+        const size_t row = (size_t) p.geo.n_head_kv[(size_t) l] * 128 * sizeof(uint16_t);
+        if (p.geo.is_swa[(size_t) l]) {
+            bytes += 2 * (int64_t) kv_.cap * row;
+        } else if (l < (int) kv_.elastic_k.size() && kv_.elastic_k[(size_t) l]) {
+            bytes += (int64_t) (kv_.elastic_k[(size_t) l]->backed() + kv_.elastic_v[(size_t) l]->backed());
+        } else {
+            bytes += 2 * (int64_t) kv_.max_context * row;
+        }
     }
     kv_bytes_ = bytes;
+}
+
+bool StepSession::ensure_kv_positions(int64_t positions, std::string& err) {
+    kv_grow_failed_ = false;
+    if (positions < 0 || positions > max_context_) {
+        err = "step35: the context is full";
+        return false;
+    }
+    if (!ensure_kv(err)) return false;
+    if (positions <= kv_.backed_positions) return true;
+    if (!kv_.elastic) {
+        err = "step35: the full KV allocation is not elastic";
+        return false;
+    }
+    const int64_t target = std::min<int64_t>(max_context_,
+        (positions + kStep35KvGrowPositions - 1) / kStep35KvGrowPositions * kStep35KvGrowPositions);
+    if (target <= kv_.backed_positions) return true;
+
+    // The custom tier is a fixed arena. Release it before mapping so the new extents can use its slots; the normal
+    // prepare/run path recreates it afterwards with whatever room remains.
+    for (int d : std::set<int>(layer_devices_.begin(), layer_devices_.end())) {
+        if (!model_.tier_for_device(d)) continue;
+        if (!model_.release_tier(d, err)) return false;
+        kv_tier_released_ = true;
+    }
+
+    const int n = model_.pack().geo.n_layers;
+    std::vector<uint64_t> old_k((size_t) n, 0), old_v((size_t) n, 0);
+    for (int l = 0; l < n; ++l) {
+        if (model_.pack().geo.is_swa[(size_t) l] || !kv_.elastic_k[(size_t) l]) continue;
+        old_k[(size_t) l] = kv_.elastic_k[(size_t) l]->backed();
+        old_v[(size_t) l] = kv_.elastic_v[(size_t) l]->backed();
+    }
+    const int64_t old_positions = kv_.backed_positions;
+    bool ok = true, refused = false;
+    for (int l = 0; l < n && ok; ++l) {
+        if (model_.pack().geo.is_swa[(size_t) l] || !kv_.elastic_k[(size_t) l]) continue;
+        core::OnDevice here(kv_.device[(size_t) l]);
+        const size_t row = (size_t) model_.pack().geo.n_head_kv[(size_t) l] * 128 * sizeof(uint16_t);
+        const uint64_t want = (uint64_t) target * row;
+        const uint64_t keep = model_.kv_keep_free(kv_.device[(size_t) l]);
+        ok = kv_.elastic_k[(size_t) l]->ensure(want, keep, err) && kv_.elastic_v[(size_t) l]->ensure(want, keep, err);
+        if (!ok)
+            refused = kv_.elastic_k[(size_t) l]->out_of_memory() || kv_.elastic_v[(size_t) l]->out_of_memory() ||
+                      err.find("VRAM reserve") != std::string::npos || err.find("out of device memory") != std::string::npos;
+    }
+    if (!ok) {
+        // A grow is transactional from the session's point of view: unmap any extents added before the failure.
+        for (int l = 0; l < n; ++l) {
+            if (model_.pack().geo.is_swa[(size_t) l] || !kv_.elastic_k[(size_t) l]) continue;
+            core::OnDevice here(kv_.device[(size_t) l]);
+            kv_.elastic_k[(size_t) l]->trim(old_k[(size_t) l]);
+            kv_.elastic_v[(size_t) l]->trim(old_v[(size_t) l]);
+        }
+        kv_.backed_positions = old_positions;
+        recount_kv_bytes();
+        kv_grow_failed_ = refused;
+        return false;
+    }
+    kv_.backed_positions = target;
+    recount_kv_bytes();
     return true;
+}
+
+bool StepSession::trim_kv_to(int64_t positions) {
+    if (!kv_.elastic || positions >= kv_.backed_positions) return true;
+    positions = std::max<int64_t>(positions, 0);
+    const int n = model_.pack().geo.n_layers;
+    for (int l = 0; l < n; ++l) {
+        if (model_.pack().geo.is_swa[(size_t) l] || !kv_.elastic_k[(size_t) l]) continue;
+        core::OnDevice here(kv_.device[(size_t) l]);
+        const size_t row = (size_t) model_.pack().geo.n_head_kv[(size_t) l] * 128 * sizeof(uint16_t);
+        const uint64_t want = (uint64_t) positions * row;
+        kv_.elastic_k[(size_t) l]->trim(want);
+        kv_.elastic_v[(size_t) l]->trim(want);
+    }
+    // trim() releases whole extents and may leave physical backing beyond `positions`. That is safe: the logical
+    // position remains the requested one, and a later ensure() reuses any already-backed extent instead of mapping it
+    // twice. Keeping the logical value also makes base/above-base reporting independent of allocation granularity.
+    kv_.backed_positions = positions;
+    recount_kv_bytes();
+    return true;
+}
+
+model::Result StepSession::kv_back(int64_t positions) {
+    if (positions < 0) return {model::Status::Refused, "step35: negative KV position"};
+    positions = std::min<int64_t>(positions, max_context_);
+    std::string err;
+    if (!ensure_kv_positions(positions, err))
+        return {kv_grow_failed_ ? model::Status::Refused : model::Status::Error, "step35: " + err};
+    return {};
+}
+
+void StepSession::kv_trim(int64_t positions) {
+    (void) trim_kv_to(positions);
+}
+
+int64_t StepSession::trim_kv(int64_t keep) {
+    if (!kv_.elastic) return 0;
+    const int64_t old = kv_.backed_positions;
+    int64_t target = std::max<int64_t>(keep, kv_.base_positions);
+    if (target > kv_.base_positions)
+        target = std::min<int64_t>(max_context_,
+            (target + kStep35KvGrowPositions - 1) / kStep35KvGrowPositions * kStep35KvGrowPositions);
+    target = std::min(target, old);
+    if (!trim_kv_to(target)) return 0;
+    const int64_t freed = old - kv_.backed_positions;
+    if (kv_tier_released_) {
+        std::string tier_err;
+        if (!ensure_tier(tier_err))
+            basalt::log::warn("basalt step35", "could not restore the expert tier after KV trim: %s", tier_err.c_str());
+    }
+    return freed;
+}
+
+bool StepSession::kv_above_base() const {
+    return kv_.elastic && kv_.backed_positions > kv_.base_positions;
+}
+
+bool StepSession::kv_card_room(int device, uint64_t& spare, uint64_t& backed, uint64_t& per_position) const {
+    spare = backed = per_position = 0;
+    const auto* tier = model_.tier_for_device(device);
+    if (!tier) return false;
+    core::OnDevice here(device);
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+    uint64_t max_blob = 0;
+    for (const auto& layer : model_.pack().experts) max_blob = std::max<uint64_t>(max_blob, layer.blob_bytes);
+    const uint64_t keep = model_.kv_keep_free(device);
+    const uint64_t available = (uint64_t) free_b + (uint64_t) tier->slots() * max_blob;
+    spare = available > keep ? available - keep : 0;
+    const auto& g = model_.pack().geo;
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (g.is_swa[(size_t) l] || kv_.device[(size_t) l] != device) continue;
+        const size_t row = (size_t) g.n_head_kv[(size_t) l] * 128 * sizeof(uint16_t);
+        per_position += 2 * row;
+        if (l < (int) kv_.elastic_k.size() && kv_.elastic_k[(size_t) l]) {
+            backed += kv_.elastic_k[(size_t) l]->backed() + kv_.elastic_v[(size_t) l]->backed();
+        } else {
+            backed += 2 * (uint64_t) kv_.max_context * row;
+        }
+    }
+    return true;
+}
+
+int64_t StepSession::kv_ceiling() {
+    if (!kv_.elastic) return -1;
+    int64_t result = max_context_;
+    bool any = false;
+    for (int d : std::set<int>(layer_devices_.begin(), layer_devices_.end())) {
+        uint64_t spare = 0, backed = 0, per_position = 0;
+        if (!kv_card_room(d, spare, backed, per_position)) return -1;
+        if (per_position == 0) continue;
+        any = true;
+        const uint64_t total = backed + spare;
+        const int64_t fit = (int64_t) std::min<uint64_t>(total / per_position, (uint64_t) max_context_);
+        result = std::min(result, fit);
+    }
+    return any ? result : -1;
+}
+
+uint64_t StepSession::kv_room_wanted(int64_t positions) {
+    if (!kv_.elastic || positions <= kv_.backed_positions) return 0;
+    positions = std::min<int64_t>(positions, max_context_);
+    const int64_t target = std::min<int64_t>(max_context_,
+        (positions + kStep35KvGrowPositions - 1) / kStep35KvGrowPositions * kStep35KvGrowPositions);
+    uint64_t wanted = 0;
+    for (int d : std::set<int>(layer_devices_.begin(), layer_devices_.end())) {
+        uint64_t spare = 0, backed = 0, per_position = 0;
+        if (!kv_card_room(d, spare, backed, per_position) || per_position == 0) continue;
+        const uint64_t target_bytes = (uint64_t) target * per_position;
+        const uint64_t grow = target_bytes > backed ? target_bytes - backed : 0;
+        if (grow > spare) wanted += grow - spare;
+    }
+    return wanted;
+}
+
+void StepSession::kv_room_take() {
+    std::string err;
+    if (!ensure_tier(err)) basalt::log::warn("basalt step35", "could not restore the expert tier: %s", err.c_str());
 }
 
 bool StepSession::ensure_experts(std::string& err) {
@@ -90,7 +297,9 @@ bool StepSession::ensure_experts(std::string& err) {
 }
 
 bool StepSession::ensure_tier(std::string& err) {
-    return model_.ensure_tier(err);
+    if (!model_.ensure_tier(err)) return false;
+    kv_tier_released_ = false;
+    return true;
 }
 
 int StepSession::prefill_cap(int rows) const {
@@ -122,6 +331,7 @@ bool StepSession::ensure_scratch(int rows, std::string& err) {
                 return false;
             }
             if (!model_.release_tier(d, err)) return false;
+            kv_tier_released_ = true;
         }
         if (!workspace_.reserve(d, bytes, err)) return false;
     }
@@ -145,6 +355,9 @@ model::Result StepSession::prefill_embeddings(const float* rows, int count, int6
     if (pos < 0 || count > max_context_ - pos) return {model::Status::Refused, "step35: the context is full"};
     const size_t width = (size_t) model_.pack().geo.n_embd;
     // The forward's boundary split also advances the token pointer, even when using supplied embeddings.
+    std::string kv_err;
+    if (!ensure_kv_positions(pos + count, kv_err))
+        return {kv_grow_failed_ ? model::Status::Refused : model::Status::Error, "step35: " + kv_err};
     auto ready = prepare();
     if (!ready.ok()) return ready;
     const int chunk = prefill_cap(count);
@@ -164,14 +377,17 @@ model::Result StepSession::run_tokens(const int32_t* tokens, int n, int64_t pos,
                                      const DeviceSample* sample, const std::vector<float>* embeddings) {
     if (n < 1 || n > model_.chunk_rows())
         return {model::Status::Error, "step35: a step takes 1.." + std::to_string(model_.chunk_rows()) + " tokens"};
-    if (pos < 0 || pos + n > max_context_) return {model::Status::Refused, "step35: the context is full"};
+    if (pos < 0 || pos > max_context_ || n > max_context_ - pos)
+        return {model::Status::Refused, "step35: the context is full"};
     const auto started = std::chrono::steady_clock::now();
     const auto elapsed_ms = [&] {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     };
     {
         std::string err;
-        if (!ensure_kv(err) || !ensure_experts(err) || !ensure_scratch(n, err) || !ensure_tier(err))
+        if (!ensure_kv_positions(pos + n, err))
+            return {kv_grow_failed_ ? model::Status::Refused : model::Status::Error, "step35: " + err};
+        if (!ensure_experts(err) || !ensure_scratch(n, err) || !ensure_tier(err))
             return {model::Status::Error, "step35: " + err};
         if (basalt::core::diagnostics().profile)
             basalt::log::info("basalt step35", "after ensure experts/kv/tier T=%d wall_ms=%.3f", n, elapsed_ms());
@@ -206,6 +422,8 @@ model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
     };
     if (r.n_tokens < 0) return {model::Status::Error, "step35: negative prefill length"};
     if (r.n_tokens == 0) return {};
+    if (r.pos < 0 || r.pos > max_context_ || r.n_tokens > max_context_ - r.pos)
+        return {model::Status::Refused, "step35: the context is full"};
     // A new conversation starts at position 0 in the same session: the KV cells are overwritten as it reads, so only the
     // logical position needs rewinding.
     if (r.pos == 0 && pos_ != 0) {
@@ -213,6 +431,9 @@ model::Result StepSession::prefill_chunk(const model::PrefillRequest& r) {
         logits_rows_ = 0;
     }
     if (r.pos != pos_) return {model::Status::Error, "step35: prefill out of order"};
+    std::string kv_err;
+    if (!ensure_kv_positions(r.pos + r.n_tokens, kv_err))
+        return {kv_grow_failed_ ? model::Status::Refused : model::Status::Error, "step35: " + kv_err};
     auto ready = prepare();
     if (!ready.ok()) return ready;
     const int cap = prefill_cap(r.n_tokens);
@@ -384,6 +605,7 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
 }
 
 namespace {
+
 // Device buffer of one KV layer, in logical order: rows [0, rows] of the buffer (caller asserts rows valid), copied
 // to host in <= 2 contiguous runs (SWA rings store pos at slot pos % cap).
 bool copy_cells_out(void* dev, core::ConversationBuffer& host, size_t cell_bytes, int64_t rows, bool swa, int64_t cap,
@@ -451,12 +673,16 @@ bool copy_cells_in(void* dev, const core::ConversationBuffer& host, size_t cell_
 model::Result StepSession::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (kv_.k.empty() || (int64_t) kv_.k.size() != model_.pack().geo.n_layers)
         return {model::Status::Error, "step35: save before KV allocation"};
+    if (positions < 0 || positions > max_context_ || positions > pos_)
+        return {model::Status::Error, "step35: cells past the session position"};
+    std::string kv_err;
+    if (!ensure_kv_positions(positions, kv_err))
+        return {kv_grow_failed_ ? model::Status::Refused : model::Status::Error, "step35: " + kv_err};
     const std::string err_ref;
     for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
         if (!kv_.k[(size_t) l]) continue;
         const int64_t rows = layer_cells(l, positions);
         if (rows <= 0) continue;
-        if (positions > pos_) return {model::Status::Error, "step35: cells past the session position"};
         core::ConversationKv e;
         e.format = 1;  // our fp16 cell store; restore checks it back
         e.cells = rows;
@@ -484,10 +710,14 @@ model::Result StepSession::save_cells(std::vector<core::ConversationKv>& kv, int
 }
 
 model::Result StepSession::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (positions < 0 || positions > max_context_)
+        return {model::Status::Error, "step35: invalid cell count"};
+    std::string err;
+    if (!ensure_kv_positions(positions, err))
+        return {kv_grow_failed_ ? model::Status::Refused : model::Status::Error, "step35: " + err};
     if (kv_.k.empty() || (int64_t) kv_.k.size() != model_.pack().geo.n_layers)
         return {model::Status::Error, "step35: restore before KV allocation"};
     size_t idx = 0;
-    std::string err;
     for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
         if (!kv_.k[(size_t) l]) continue;
         const int64_t rows = layer_cells(l, positions);
@@ -539,17 +769,20 @@ size_t StepSession::running_bytes() const {
 }
 
 model::Result StepSession::running_state(int64_t pos, bool save, core::RunningState& s) {
-    (void) save;
     if (kv_.k.empty() || (int64_t) kv_.k.size() != model_.pack().geo.n_layers)
         return {model::Status::NotImplemented, "step35: KV not allocated yet"};
-    if (pos > pos_) return {model::Status::Error, "step35: checkpoint past the session position"};
-    // Whole KV cell buffers per layer, split by card exactly as the forward does (regions byte value = the layer's
-    // whole cells buffer, the layout checkpoint_transfer copies verbatim).
+    if (pos < 0 || pos > max_context_) return {model::Status::Error, "step35: invalid checkpoint position"};
+    if (save && pos > pos_) return {model::Status::Error, "step35: checkpoint past the session position"};
+    std::string err;
+    if (!ensure_kv_positions(pos, err))
+        return {kv_grow_failed_ ? model::Status::Refused : model::Status::Error, "step35: " + err};
+    // Whole KV cell buffers per layer, split by card exactly as the forward does. Only the positions needed by this
+    // checkpoint are copied; full-attention extents are backed by ensure_kv_positions above.
     std::vector<core::DeviceRegion> main, peer;
     int d0 = -1, d1 = -1;
     for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
         if (!kv_.k[(size_t) l]) continue;
-        const int cells = model_.pack().geo.is_swa[(size_t) l] ? kv_.cap : kv_.max_context;
+        const int64_t cells = layer_cells(l, pos);
         const size_t row = layer_cell_bytes(l);
         core::DeviceRegion k{kv_.k[(size_t) l], (size_t) cells * row};
         core::DeviceRegion v{kv_.v[(size_t) l], (size_t) cells * row};
@@ -577,6 +810,7 @@ model::Result StepSession::running_restored(int64_t pos, const uint8_t* head) {
 }
 
 size_t StepSession::cells_bytes(int64_t positions) const {
+    if (positions < 0 || positions > max_context_) return 0;
     size_t n = 0;
     for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
         const int64_t rows = layer_cells(l, positions);
