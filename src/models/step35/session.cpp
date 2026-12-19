@@ -606,35 +606,19 @@ std::optional<model::Result> StepSession::prefill_pipelined(const model::Prefill
 
 namespace {
 
-// Device buffer of one KV layer, in logical order: rows [0, rows] of the buffer (caller asserts rows valid), copied
-// to host in <= 2 contiguous runs (SWA rings store pos at slot pos % cap).
-bool copy_cells_out(void* dev, core::ConversationBuffer& host, size_t cell_bytes, int64_t rows, bool swa, int64_t cap,
+// Full-attention cells are positional and contiguous. SWA rings are checkpointed through running_state instead.
+constexpr size_t kRunningHeadBytes = 2 * sizeof(int64_t);
+
+bool copy_cells_out(void* dev, core::ConversationBuffer& host, size_t cell_bytes, int64_t rows,
                     cudaStream_t st, std::string& err) {
     const size_t bytes = (size_t) rows * cell_bytes;
-    host.resize(bytes);
-    const auto runs = swa ? std::vector<std::pair<int64_t, int64_t>>{
-                             {(rows > 0 ? ((rows - 1) % cap) + 1 : 0), rows}}  // last contiguous logical window edge
-                        : std::vector<std::pair<int64_t, int64_t>>{{0, rows}};
-    // Walk logical order in device-ring runs: from position max(0, rows - cap) to rows, slots are contiguous.
-    int64_t begin = swa && rows > cap ? rows - cap : 0;
-    for (int64_t pos = begin; pos < rows;) {
-        const int64_t slot = swa ? (pos % cap) : pos;
-        const int64_t run = swa ? std::min(rows, pos + (cap - slot)) - pos : rows - pos;
-        if (run <= 0) break;
-        const uint8_t* src = (const uint8_t*) dev + (size_t) slot * cell_bytes;
-        const size_t off = (size_t) (pos - begin) * cell_bytes;
-        if (!host.visit(off, (size_t) run * cell_bytes, [&](uint8_t* p, size_t n, size_t at) {
-                (void) at;
-                return cudaMemcpyAsync(p, src, n, cudaMemcpyDeviceToHost, st) == cudaSuccess;
-            })) {
-            err = "step35: saving cells";
-            return false;
-        }
-        pos += run;
+    host.resize_for_overwrite(bytes);
+    if (!host.visit(0, bytes, [&](uint8_t* p, size_t n, size_t at) {
+            return cudaMemcpyAsync(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost, st) == cudaSuccess;
+        })) {
+        err = "step35: saving cells";
+        return false;
     }
-    // caller-visible rows count is `rows` logical cells at positions [rows - stored, rows): we copied the trailing
-    // window. For the ring case the earliest logical rows are genuinely gone downstream of may_save guards.
-    (void) runs;
     if (cudaStreamSynchronize(st) != cudaSuccess) {
         err = "step35: cells sync";
         return false;
@@ -642,25 +626,14 @@ bool copy_cells_out(void* dev, core::ConversationBuffer& host, size_t cell_bytes
     return true;
 }
 
-bool copy_cells_in(void* dev, const core::ConversationBuffer& host, size_t cell_bytes, int64_t rows, bool swa,
-                   int64_t cap, cudaStream_t st, std::string& err) {
-    // Host rows are the logical rows [0, rows] as save_cells wrote (ring window aligned at the end).
-    int64_t begin = swa && rows > cap ? rows - cap : 0;
-    for (int64_t pos = begin; pos < rows;) {
-        const int64_t slot = swa ? (pos % cap) : pos;
-        const int64_t run = swa ? std::min(rows, pos + (cap - slot)) - pos : rows - pos;
-        if (run <= 0) break;
-        const size_t off = (size_t) (pos - begin) * cell_bytes;
-        uint8_t* dst = (uint8_t*) dev + (size_t) slot * cell_bytes;
-        const size_t bytes = (size_t) run * cell_bytes;
-        if (!host.visit(off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                (void) at;
-                return cudaMemcpyAsync(dst, p, n, cudaMemcpyHostToDevice, st) == cudaSuccess;
-            })) {
-            err = "step35: restoring cells";
-            return false;
-        }
-        pos += run;
+bool copy_cells_in(void* dev, const core::ConversationBuffer& host, size_t cell_bytes, int64_t rows,
+                   cudaStream_t st, std::string& err) {
+    const size_t bytes = (size_t) rows * cell_bytes;
+    if (!host.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+            return cudaMemcpyAsync((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice, st) == cudaSuccess;
+        })) {
+        err = "step35: restoring cells";
+        return false;
     }
     if (cudaStreamSynchronize(st) != cudaSuccess) {
         err = "step35: cells sync";
@@ -671,38 +644,34 @@ bool copy_cells_in(void* dev, const core::ConversationBuffer& host, size_t cell_
 }  // namespace
 
 model::Result StepSession::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (kv_.k.empty() || (int64_t) kv_.k.size() != model_.pack().geo.n_layers)
+    const auto& g = model_.pack().geo;
+    if (kv_.k.empty() || (int64_t) kv_.k.size() != g.n_layers || (int64_t) kv_.v.size() != g.n_layers)
         return {model::Status::Error, "step35: save before KV allocation"};
     if (positions < 0 || positions > max_context_ || positions > pos_)
         return {model::Status::Error, "step35: cells past the session position"};
     std::string kv_err;
     if (!ensure_kv_positions(positions, kv_err))
         return {kv_grow_failed_ ? model::Status::Refused : model::Status::Error, "step35: " + kv_err};
-    const std::string err_ref;
-    for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
-        if (!kv_.k[(size_t) l]) continue;
-        const int64_t rows = layer_cells(l, positions);
-        if (rows <= 0) continue;
+    kv.clear();
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (g.is_swa[(size_t) l] || !kv_.k[(size_t) l] || !kv_.v[(size_t) l]) continue;
+        if (positions <= 0) continue;
         core::ConversationKv e;
         e.format = 1;  // our fp16 cell store; restore checks it back
-        e.cells = rows;
-        e.heads = model_.pack().geo.n_head_kv[(size_t) l];
-        e.head_dim = model_.pack().geo.head_dim;
+        e.cells = positions;
+        e.heads = g.n_head_kv[(size_t) l];
+        e.head_dim = g.head_dim;
         e.page_size = 1;
         e.pooled_rows = 0;
         e.idx_dim = 0;
-        const bool swa = model_.pack().geo.is_swa[(size_t) l];
         const size_t cb = layer_cell_bytes(l);
-        const int64_t cap = swa ? kv_.cap : 0;
         const int d = kv_.device.empty() ? 0 : kv_.device[(size_t) l];
         std::string err;
         {
             core::OnDevice here(d);
-            if (!copy_cells_out(kv_.k[(size_t) l], e.k, cb, rows, swa, cap,
-                                (cudaStream_t) card_stream(d), err) ||
-                !copy_cells_out(kv_.v[(size_t) l], e.v, cb, rows, swa, cap,
-                                (cudaStream_t) card_stream(d), err))
-                return {model::Status::Error, err.empty() ? err_ref : err};
+            if (!copy_cells_out(kv_.k[(size_t) l], e.k, cb, positions, (cudaStream_t) card_stream(d), err) ||
+                !copy_cells_out(kv_.v[(size_t) l], e.v, cb, positions, (cudaStream_t) card_stream(d), err))
+                return {model::Status::Error, err};
         }
         kv.push_back(std::move(e));
     }
@@ -710,34 +679,29 @@ model::Result StepSession::save_cells(std::vector<core::ConversationKv>& kv, int
 }
 
 model::Result StepSession::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    const auto& g = model_.pack().geo;
     if (positions < 0 || positions > max_context_)
         return {model::Status::Error, "step35: invalid cell count"};
     std::string err;
     if (!ensure_kv_positions(positions, err))
         return {kv_grow_failed_ ? model::Status::Refused : model::Status::Error, "step35: " + err};
-    if (kv_.k.empty() || (int64_t) kv_.k.size() != model_.pack().geo.n_layers)
+    if (kv_.k.empty() || (int64_t) kv_.k.size() != g.n_layers || (int64_t) kv_.v.size() != g.n_layers)
         return {model::Status::Error, "step35: restore before KV allocation"};
     size_t idx = 0;
-    for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
-        if (!kv_.k[(size_t) l]) continue;
-        const int64_t rows = layer_cells(l, positions);
-        if (rows <= 0) continue;
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (g.is_swa[(size_t) l] || !kv_.k[(size_t) l] || !kv_.v[(size_t) l] || positions <= 0) continue;
         if (idx >= kv.size()) return {model::Status::Error, "step35: checkpoint carries too few caches"};
         const auto& e = kv[idx++];
-        if (e.format != 1 || e.head_dim != model_.pack().geo.head_dim)
-            return {model::Status::Error, "step35: a parked conversation has other caches"};
-        if ((int64_t) (e.k.size() / std::max<size_t>(layer_cell_bytes(l), 1)) != rows)
-            return {model::Status::Error, "step35: a parked conversation has other caches"};
-        const bool swa = model_.pack().geo.is_swa[(size_t) l];
         const size_t cb = layer_cell_bytes(l);
-        const int64_t cap = swa ? kv_.cap : 0;
+        const size_t bytes = (size_t) positions * cb;
+        if (e.format != 1 || e.cells != positions || e.heads != g.n_head_kv[(size_t) l] ||
+            e.head_dim != g.head_dim || e.page_size != 1 || e.k.size() != bytes || e.v.size() != bytes)
+            return {model::Status::Error, "step35: a parked conversation has other caches"};
         const int d = kv_.device.empty() ? 0 : kv_.device[(size_t) l];
         {
             core::OnDevice here(d);
-            if (!copy_cells_in(kv_.k[(size_t) l], e.k, cb, rows, swa, cap,
-                               (cudaStream_t) card_stream(d), err) ||
-                !copy_cells_in(kv_.v[(size_t) l], e.v, cb, rows, swa, cap,
-                               (cudaStream_t) card_stream(d), err))
+            if (!copy_cells_in(kv_.k[(size_t) l], e.k, cb, positions, (cudaStream_t) card_stream(d), err) ||
+                !copy_cells_in(kv_.v[(size_t) l], e.v, cb, positions, (cudaStream_t) card_stream(d), err))
                 return {model::Status::Error, err};
         }
     }
@@ -758,34 +722,41 @@ void* StepSession::card_stream(int device) {
 }
 
 size_t StepSession::running_bytes() const {
-    size_t n = 0;
-    for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
-        if (!kv_.k.empty() && kv_.k[(size_t) l]) {
-            const int cells = model_.pack().geo.is_swa[(size_t) l] ? kv_.cap : kv_.max_context;
-            n += layer_cell_bytes(l) * (size_t) cells * 2;
-        }
+    const auto& g = model_.pack().geo;
+    if (kv_.k.empty() || (int64_t) kv_.k.size() != g.n_layers || (int64_t) kv_.v.size() != g.n_layers) return 0;
+    size_t n = kRunningHeadBytes;
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (!g.is_swa[(size_t) l] || !kv_.k[(size_t) l] || !kv_.v[(size_t) l]) continue;
+        n += layer_cell_bytes(l) * (size_t) kv_.cap * 2;
     }
     return n;
 }
 
 model::Result StepSession::running_state(int64_t pos, bool save, core::RunningState& s) {
-    if (kv_.k.empty() || (int64_t) kv_.k.size() != model_.pack().geo.n_layers)
+    const auto& g = model_.pack().geo;
+    if (kv_.k.empty() || (int64_t) kv_.k.size() != g.n_layers || (int64_t) kv_.v.size() != g.n_layers)
         return {model::Status::NotImplemented, "step35: KV not allocated yet"};
     if (pos < 0 || pos > max_context_) return {model::Status::Error, "step35: invalid checkpoint position"};
-    if (save && pos > pos_) return {model::Status::Error, "step35: checkpoint past the session position"};
-    std::string err;
-    if (!ensure_kv_positions(pos, err))
-        return {kv_grow_failed_ ? model::Status::Refused : model::Status::Error, "step35: " + err};
-    // Whole KV cell buffers per layer, split by card exactly as the forward does. Only the positions needed by this
-    // checkpoint are copied; full-attention extents are backed by ensure_kv_positions above.
+    // A ring cannot be rewound after later tokens have overwritten it. Sizing and restore-layout queries do not copy.
+    if (save && pos != pos_) return {model::Status::Error, "step35: checkpoint position does not match the session"};
+    s.head.assign(kRunningHeadBytes, 0);
+    if (save) {
+        const int64_t head[2] = {pos, kv_.cap > 0 ? std::min<int64_t>(pos, kv_.cap) : 0};
+        std::memcpy(s.head.data(), head, sizeof head);
+    }
+    s.regions.clear();
+    s.peer_regions.clear();
+    s.further.clear();
+    s.peer_device = -1;
+    s.peer_stream = nullptr;
+    // Only the rings are running state. Full-attention cells stay positional and are saved by save_cells.
     std::vector<core::DeviceRegion> main, peer;
     int d0 = -1, d1 = -1;
-    for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
-        if (!kv_.k[(size_t) l]) continue;
-        const int64_t cells = layer_cells(l, pos);
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (!g.is_swa[(size_t) l] || !kv_.k[(size_t) l] || !kv_.v[(size_t) l]) continue;
         const size_t row = layer_cell_bytes(l);
-        core::DeviceRegion k{kv_.k[(size_t) l], (size_t) cells * row};
-        core::DeviceRegion v{kv_.v[(size_t) l], (size_t) cells * row};
+        core::DeviceRegion k{kv_.k[(size_t) l], (size_t) kv_.cap * row};
+        core::DeviceRegion v{kv_.v[(size_t) l], (size_t) kv_.cap * row};
         const int d = kv_.device.empty() ? 0 : kv_.device[(size_t) l];
         if (d0 < 0) d0 = d;
         if (d != d0 && d1 < 0) d1 = d;
@@ -797,13 +768,22 @@ model::Result StepSession::running_state(int64_t pos, bool save, core::RunningSt
     s.regions = std::move(main);
     s.peer_regions = std::move(peer);
     s.peer_device = d1;
-    s.stream = card_stream(d0 >= 0 ? d0 : 0);
+    s.stream = d0 >= 0 ? card_stream(d0) : nullptr;
     s.peer_stream = d1 >= 0 ? card_stream(d1) : nullptr;
     return {};
 }
 
 model::Result StepSession::running_restored(int64_t pos, const uint8_t* head) {
-    (void) head;
+    const auto& g = model_.pack().geo;
+    if (kv_.k.empty() || (int64_t) kv_.k.size() != g.n_layers || (int64_t) kv_.v.size() != g.n_layers)
+        return {model::Status::NotImplemented, "step35: KV not allocated yet"};
+    if (pos < 0 || pos > max_context_ || head == nullptr)
+        return {model::Status::Error, "step35: invalid running-state head"};
+    int64_t h[2];
+    std::memcpy(h, head, sizeof h);
+    const int64_t valid = kv_.cap > 0 ? std::min<int64_t>(pos, kv_.cap) : 0;
+    if (h[0] != pos || h[1] != valid)
+        return {model::Status::Error, "step35: running-state head does not match the position"};
     pos_ = pos;
     logits_rows_ = 0;
     return {};
@@ -812,11 +792,10 @@ model::Result StepSession::running_restored(int64_t pos, const uint8_t* head) {
 size_t StepSession::cells_bytes(int64_t positions) const {
     if (positions < 0 || positions > max_context_) return 0;
     size_t n = 0;
-    for (int l = 0; l < model_.pack().geo.n_layers; ++l) {
-        const int64_t rows = layer_cells(l, positions);
-        if (rows <= 0) continue;
-        n += (size_t) rows * layer_cell_bytes(l) * 2;
-        if (!model_.pack().geo.is_swa[(size_t) l] && positions > kv_.max_context) return 0;
+    const auto& g = model_.pack().geo;
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (g.is_swa[(size_t) l]) continue;
+        n += (size_t) positions * layer_cell_bytes(l) * 2;
     }
     return n;
 }

@@ -33,7 +33,7 @@ public:
     int max_verify_window() const override { return 8; }
     model::Result copy_logits(int row, float* out) override;
     model::Result set_logit_bias(const float* bias) override;
-    // Conversation checkpoint/restore (serve's conversation cache): KV cells per layer + card-split running state.
+    // Conversation checkpoint/restore: full-attention cells plus card-split SWA running state.
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
@@ -57,13 +57,6 @@ private:
     bool trim_kv_to(int64_t positions);
     bool kv_card_room(int device, uint64_t& spare, uint64_t& backed, uint64_t& per_position) const;
     bool ensure_experts(std::string& err);
-    /// Cell count one layer stores for positions < positions: full layers hold max_context cells in the alloc, SWA
-    /// layers a cap-cell ring (only already-alive cells are worth saving).
-    int64_t layer_cells(int l, int64_t positions) const {
-        const auto& g = model_.pack().geo;
-        if (!g.is_swa[(size_t) l]) return positions;
-        return std::min<int64_t>(positions, kv_.cap ? kv_.cap : positions);
-    }
     size_t layer_cell_bytes(int l) const {
         const auto& g = model_.pack().geo;
         return (size_t) g.n_head_kv[(size_t) l] * (size_t) g.head_dim * 2;  // one fp16 row

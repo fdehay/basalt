@@ -97,18 +97,17 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::vector<basalt::core::ConversationKv> saved;
-    if (!split && !sess_b.save_cells(saved, N).ok()) {
+    if (!sess_b.save_cells(saved, N).ok()) {
         std::printf("save_cells failed\n");
         return 1;
     }
     basalt::core::RunningState rs;
-    if (!sess_b.running_state(N, false, rs).ok()) {
+    if (!sess_b.running_state(N, true, rs).ok()) {
         std::printf("running_state failed\n");
         return 1;
     }
     std::printf("saved %zu cells entries; running_state %zu regions (peer %zu), %zu bytes\n", saved.size(),
                 rs.regions.size(), rs.peer_regions.size(), rs.bytes());
-    std::vector<uint8_t> running;
     if (split) {
         const auto on_device = [](const auto& regions, int device) {
             return !regions.empty() && std::all_of(regions.begin(), regions.end(), [device](const auto& region) {
@@ -120,19 +119,20 @@ int main(int argc, char** argv) {
             std::printf("running regions assigned to the wrong GPU\n");
             return 1;
         }
-        running.resize(rs.bytes());
-        if (!basalt::core::running_copy_out(rs, running.data(), err)) {
-            std::printf("running checkpoint save failed: %s\n", err.c_str());
-            return 1;
-        }
+    }
+    std::vector<uint8_t> running(rs.bytes());
+    std::memcpy(running.data(), rs.head.data(), rs.head.size());
+    if (!basalt::core::running_copy_out(rs, running.data(), err)) {
+        std::printf("running checkpoint save failed: %s\n", err.c_str());
+        return 1;
     }
     model::PrefillRequest scr;
     scr.tokens = junk.data();
     scr.n_tokens = 1024;
     scr.pos = 0;
-    if (!sess_b.prefill_chunk(scr).ok() ||
-        (split ? !basalt::core::running_copy_in(rs, running.data(), err) : !sess_b.restore_cells(saved, N).ok()) ||
-        !sess_b.running_restored(N, nullptr).ok() || !prefill(sess_b, more.data(), N, 384, 384)) {
+    if (!sess_b.prefill_chunk(scr).ok() || !sess_b.restore_cells(saved, N).ok() ||
+        !basalt::core::running_copy_in(rs, running.data(), err) ||
+        !sess_b.running_restored(N, running.data()).ok() || !prefill(sess_b, more.data(), N, 384, 384)) {
         std::printf("restore or continuation failed: %s\n", err.c_str());
         return 1;
     }
